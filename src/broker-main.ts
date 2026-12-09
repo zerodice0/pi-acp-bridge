@@ -1,7 +1,9 @@
 import { Broker } from './broker.ts';
 import type { BrokerOptions } from './broker.ts';
+import { checkNativeSupport } from './processes.ts';
 
 async function main() {
+  checkNativeSupport();
   const options = JSON.parse(Buffer.from(process.argv[2] ?? '', 'base64url').toString('utf8')) as BrokerOptions;
   const broker = new Broker(options);
   if (!await broker.start()) return;

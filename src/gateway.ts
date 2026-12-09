@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, JsonObject } from '@earendil-works/pi-ai';
 import type { AgentSession, ExtensionAPI, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { missing, privateDirectory, processInfo } from './processes.ts';
+import { checkSocketPath, missing, privateDirectory, processInfo, socketPathLimit, validStart } from './processes.ts';
 import { JsonLines, object, rpcId, text } from './protocol.ts';
 import type { Data, McpServer, RpcId } from './protocol.ts';
 import { assistant } from './transcript.ts';
@@ -29,7 +29,7 @@ function unreachable(path: string): Promise<boolean> {
 
 export async function sweepGatewaySockets(): Promise<void> {
   const root = socketRoot();
-  if (Buffer.byteLength(join(root, 'aaaaaa', 'gw.sock')) > 107) return;
+  if (Buffer.byteLength(join(root, 'aaaaaa', 'gw.sock')) > socketPathLimit) return;
   try {
     const stat = lstatSync(root);
     if (!stat.isDirectory() || stat.uid !== process.getuid?.()) return;
@@ -43,7 +43,7 @@ export async function sweepGatewaySockets(): Promise<void> {
         if (marker) {
           if (!marker.isFile() || marker.uid !== before.uid) return;
           const { pid, start } = object(JSON.parse(readFileSync(file, 'utf8')));
-          if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1 || typeof start !== 'string' || !/^[a-f\d-]+:\d+$/i.test(start)) return;
+          if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1 || !validStart(start)) return;
           // A host may be PID 1 or in process group 1; its start identity is sufficient here.
           if (processInfo(pid)?.start === start) return;
         } else {
@@ -101,7 +101,7 @@ export class Gateway {
     this.onUpdate = onUpdate;
     this.scrub = scrub;
     const root = socketRoot();
-    if (Buffer.byteLength(join(root, 'aaaaaa', 'gw.sock')) > 107) throw new Error('Gateway socket path exceeds the Linux Unix socket limit');
+    checkSocketPath(join(root, 'aaaaaa', 'gw.sock'), 'Gateway');
     privateDirectory(root);
     this.dir = mkdtempSync(join(root, '/'));
     try {

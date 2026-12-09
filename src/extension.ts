@@ -14,7 +14,7 @@ import { Gateway, selectTools } from './gateway.ts';
 import { configOption, EFFORTS, normalizeModel } from './models.ts';
 import type { Effort } from './models.ts';
 import { piHostInstallation } from './pi-installation.ts';
-import { atomicJson, privateDirectory, readJson } from './processes.ts';
+import { atomicJson, checkNativeSupport, privateDirectory, readJson, supportedOS, unsupportedOS } from './processes.ts';
 import { list, object, PROTOCOL, text } from './protocol.ts';
 import type { Data } from './protocol.ts';
 import { readOwnership, Run } from './run.ts';
@@ -27,7 +27,6 @@ export const CONTROL = 'pi-acp-bridge:run:control:v1';
 export const UPDATE = 'pi-acp-bridge:run:update:v1';
 const hostPath = fileURLToPath(new URL('./launch.mjs', import.meta.url));
 const { version: bridgeVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
-const osReason = 'Unsupported OS: pi-acp-bridge requires Linux';
 const agentPath = () => join(homedir(), '.local', 'bin', 'agy');
 const versionError = { error: 'version', supported: [PROTOCOL] };
 const errors = (error: unknown) => error instanceof Error ? error.message : 'ACP bridge operation failed';
@@ -159,9 +158,12 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     if (data.version !== PROTOCOL) { data.reply = versionError; return; }
     const agent: Data = { id: 'agy', available: false };
     let hostCommand: string[] = [];
-    if (process.platform !== 'linux') agent.reason = osReason;
+    if (!supportedOS) agent.reason = unsupportedOS;
     else {
-      try { hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)]; }
+      try {
+        checkNativeSupport();
+        hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)];
+      }
       catch (error) { agent.reason = errors(error); }
       if (hostCommand.length) {
         const check = spawnSync(agentPath(), ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
@@ -186,7 +188,7 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
   pi.events.on(START, value => {
     const data = object(value);
     if (data.version !== PROTOCOL) { data.reply = versionError; return; }
-    if (process.platform !== 'linux') { data.reply = { error: osReason }; return; }
+    if (!supportedOS) { data.reply = { error: unsupportedOS }; return; }
     if (runId) { data.reply = { error: 'Host already accepted a run' }; return; }
     try {
       const sdk = host?.();
@@ -295,17 +297,22 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     handler: async (args, ctx) => {
       const action = args.trim();
       const render = (message: string) => ctx.hasUI ? ctx.ui.notify(message, 'info') : process.stdout.write(`${message}\n`);
-      const running = process.platform === 'linux' ? statuses() : [];
+      if (action !== 'status' && action !== 'stop') { render('Usage: /acp-bridge status|stop'); return; }
+      let running: BrokerStatus[];
+      try {
+        checkNativeSupport();
+        running = statuses();
+      } catch (error) { render(errors(error)); return; }
       if (action === 'status') {
         render(running.length ? JSON.stringify(running) : 'No ACP bridge broker is running');
-      } else if (action === 'stop') {
+      } else {
         const results = await Promise.allSettled(running.map(async status => {
           const client = await BrokerClient.connect({ start: false, dir: join(dirname(brokerDirectory()), `broker-v${status.protocol}`) });
           try { await client.stopBroker(); } finally { client.disconnect(); }
         }));
         render(results.some(result => result.status === 'rejected') ? 'Could not stop all ACP bridge brokers' :
           running.length ? 'ACP bridge stop requested' : 'No ACP bridge broker is running');
-      } else render('Usage: /acp-bridge status|stop');
+      }
     },
   });
 }

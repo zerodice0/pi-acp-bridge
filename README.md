@@ -36,12 +36,14 @@
 ## 요구 사항
 
 - pi 1.8.x (설계와 실측 기준 버전입니다. 다른 버전은 아직 확인하지 않았습니다)
-- 브로커를 실행하려면 Node.js 22.19 이상, Linux, `flock`이 필요합니다.
+- Node.js 22.19 이상과 Linux 또는 macOS가 필요합니다. 브로커는 Koffi를 통해 운영체제의 파일 잠금을 사용합니다. 별도의 `flock` 명령은 필요하지 않습니다.
 - 실제 에이전트를 실행하려면 공식 Antigravity CLI(`agy`)를 설치하고 `agy`에서 로그인해야 합니다. 가짜 에이전트로 시험할 때는 필요하지 않습니다.
 
 ## 설치
 
-`pi install git:github.com/zerodice0/pi-acp-bridge`로 설치하거나, 체크아웃한 로컬 경로를 `pi install`에 넘깁니다. 호스트는 `hello` 응답의 `hostCommand`로 실행합니다. 이 명령은 실행 중인 pi 설치본의 라이브러리를 사용하므로 확장 폴더에 pi를 따로 설치하지 않아도 됩니다.
+`pi install git:github.com/zerodice0/pi-acp-bridge`로 설치합니다. pi 1.8.0은 `pi install <로컬 경로>`를 실행할 때 경로만 등록하고 npm 의존성은 설치하지 않습니다. 로컬 체크아웃을 사용하려면 그 폴더에서 `npm ci --omit=dev --legacy-peer-deps`로 런타임 의존성을 설치한 뒤(선택 의존성을 생략하지 마세요), 폴더 경로를 `pi install`에 넘깁니다. 호스트는 `hello` 응답의 `hostCommand`로 실행하며, 실행 중인 pi 설치본의 라이브러리를 쓰므로 확장 폴더에 pi를 따로 설치하지 않습니다.
+
+브로커와 도구 게이트웨이는 사용자 홈의 `~/.cache/pi-acp-bridge` 아래에 유닉스 소켓을 만들며, 네트워크 포트를 열지 않습니다. 전체 소켓 경로가 UTF-8 기준으로 Linux에서 107바이트, macOS에서 103바이트를 넘으면 실행을 거절합니다. 운영체제의 경로 필드에서 마지막 1바이트는 종료 문자에 쓰입니다.
 
 ## 개발과 시험
 

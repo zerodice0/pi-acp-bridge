@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { ACP_CLOSE_MS } from './acp.ts';
 import { brokerStatuses } from './broker.ts';
 import type { BrokerOptions, BrokerStatus } from './broker.ts';
-import { minimalEnv, privateDirectory } from './processes.ts';
+import { checkNativeSupport, checkSocketPath, minimalEnv, privateDirectory } from './processes.ts';
 import { Disconnected, JsonLines, object, PROTOCOL, Requests, rpcId, text } from './protocol.ts';
 import type { Data, PermissionReply, PromptResult, SessionHandle, SessionParams } from './protocol.ts';
 import type { QuotaSnapshot } from './quota.ts';
@@ -39,14 +39,13 @@ export const brokerDirectory = () => join(homedir(), '.cache', 'pi-acp-bridge', 
 
 function launch(options: BrokerOptions): Promise<void> {
   const payload = Buffer.from(JSON.stringify(options)).toString('base64url');
-  // Keep a kernel lock over startup and teardown. It is released even after SIGKILL.
-  // The detached child calls setsid on Unix; the flock exec does not introduce a second broker process.
-  const child = spawn('flock', ['--nonblock', '--no-fork', options.dir, process.execPath, entry, 'broker', payload], {
+  // The detached Node process calls setsid and holds its own startup and lifetime lock.
+  const child = spawn(process.execPath, [entry, 'broker', payload], {
     cwd: options.dir, env: minimalEnv(process.env), detached: true, stdio: 'ignore',
   });
   child.unref();
   return new Promise((resolve, reject) => {
-    child.once('error', error => reject(new Error(`Cannot start broker (${(error as NodeJS.ErrnoException).code ?? 'spawn error'}); Linux flock is required`)));
+    child.once('error', error => reject(new Error(`Cannot start broker (${(error as NodeJS.ErrnoException).code ?? 'spawn error'})`)));
     child.once('spawn', resolve);
   });
 }
@@ -94,7 +93,8 @@ export class BrokerClient {
       timeoutMs = 10_000, start = true, ...settings } = options;
     const dir = resolve(location);
     const socket = join(dir, 'broker.sock');
-    if (Buffer.byteLength(socket) > 107) throw new Error('Broker socket path exceeds the Unix socket limit');
+    checkSocketPath(socket, 'Broker');
+    checkNativeSupport();
     const deadline = performance.now() + timeoutMs;
     let launchAt = -Infinity;
     let attempts = 0;

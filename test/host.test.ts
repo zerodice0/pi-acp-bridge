@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { getPackageDir, SessionManager } from '@earendil-works/pi-coding-agent';
 import { BrokerClient } from '../src/broker-client.ts';
-import { processInfo, sameProcess } from '../src/processes.ts';
+import { processInfo, sameProcess, socketPathLimit } from '../src/processes.ts';
 import type { Data } from '../src/protocol.ts';
 import { fake, temporary, until } from './helpers.ts';
 import { normalizeSession } from './fixtures/normalize-session.ts';
@@ -18,12 +18,13 @@ const fixture = (name: string) => join(root, 'test', 'fixtures', name);
 const hostCommand = [process.execPath, join(root, 'src', 'launch.mjs'), 'host', getPackageDir()];
 function setup(t: TestContext, install = true) {
   const env = temporary(t);
-  const cwd = join(env.dir, 'work');
+  const work = join(env.dir, 'work');
   const home = join(env.dir, 'home');
   const agent = join(home, '.pi', 'agent');
   const dir = join(home, '.cache', 'pi-acp-bridge', 'broker-v1');
   const exe = join(home, '.local', 'bin', 'agy');
-  for (const path of [cwd, join(agent, 'extensions'), join(cwd, '.pi', 'extensions'), dirname(exe)]) mkdirSync(path, { recursive: true });
+  for (const path of [work, join(agent, 'extensions'), join(work, '.pi', 'extensions'), dirname(exe)]) mkdirSync(path, { recursive: true });
+  const cwd = realpathSync(work);
   if (install) symlinkSync(fake, exe);
   for (const path of [join(agent, 'extensions'), join(cwd, '.pi', 'extensions')]) {
     writeFileSync(join(path, 'not-loaded.mjs'), 'throw new Error("An unrequested extension was loaded");\n');
@@ -222,7 +223,8 @@ for (const [label, expected] of [['resume', 'resume'], ['load', 'load'], ['fresh
 
 for (const mistake of ['model', 'effort', 'missing-agy', 'broker-start', 'socket-path']) test(`host reports ${mistake} without dispatching a prompt`, async t => {
   const env = setup(t, mistake !== 'missing-agy');
-  const home = mistake === 'socket-path' ? join(env.home, 'x'.repeat(100)) : env.home;
+  const room = socketPathLimit - Buffer.byteLength(join(env.home, 'x', '.cache/pi-acp-bridge/s/aaaaaa/gw.sock')) + 1;
+  const home = mistake === 'socket-path' ? join(env.home, 'é' + 'x'.repeat(room - 1)) : env.home;
   if (mistake === 'broker-start') {
     const brokerPath = env.brokerDir;
     mkdirSync(dirname(brokerPath), { recursive: true });

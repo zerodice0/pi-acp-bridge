@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, readdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { appendFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { setImmediate as nextPoll, setTimeout as sleep } from 'node:timers/promi
 import { AcpClient } from './acp.ts';
 import { advertisedModels } from './models.ts';
 import type { AgentModels } from './models.ts';
-import { atomicJson, groupMembers, minimalEnv, missing, privateDirectory, processInfo, readJson, sameProcess, signal, stopStaleGroup } from './processes.ts';
+import { atomicJson, checkSocketPath, groupMembers, minimalEnv, missing, privateDirectory, processInfo, readJson, sameProcess, signal, stopStaleGroup, tryFileLock } from './processes.ts';
 import type { Identity } from './processes.ts';
 import { hashSecret, isVersionDirectory, OwnerStore, ownerRoot, ownsSecret } from './owners.ts';
 import { PROTOCOL, Disconnected, JsonLines, RpcError, SESSION_METHODS, cancelled, object, optionsOf, rejectPermission, rpcId, text } from './protocol.ts';
@@ -99,13 +99,14 @@ export class Broker {
   private probingIdle = false;
   private acceptCount = 0;
   private stopping?: Promise<void>;
+  private unlock?: () => void;
   private readonly quota: Quota;
 
   constructor(options: BrokerOptions) {
     this.options = options;
     this.owners = new OwnerStore(options.dir, code => this.log('Read shared ownership records', { code }));
     const identity = processInfo(process.pid);
-    if (!identity || identity.group !== identity.pid) throw new Error('The broker requires its own Linux process group');
+    if (!identity || identity.group !== identity.pid) throw new Error('The broker requires its own process group');
     this.identity = identity;
     this.quota = new Quota(async () => {
       try {
@@ -118,20 +119,25 @@ export class Broker {
   }
   private path(name: string) { return join(this.options.dir, name); }
   async start(): Promise<boolean> {
+    checkSocketPath(this.path('broker.sock'), 'Broker');
     privateDirectory(this.options.dir);
-    // The launcher holds a kernel flock on the directory, including during stale-lock recovery.
-    // O_EXCL records the owner for process identity checks and crash recovery.
+    // Keep the directory inode locked through stale cleanup, serving and orderly shutdown.
+    // On Linux this is also the inode locked by older launchers.
+    const unlock = tryFileLock(this.options.dir, true);
+    if (!unlock) return false;
     const lock = this.path('broker.lock');
-    let previous: Identity | undefined;
-    try { previous = readJson<Identity>(lock); }
-    catch (error) { if (!(error instanceof SyntaxError)) throw error; }
-    if (sameProcess(previous)) return false;
-    unlink(lock);
-    writeFileSync(lock, JSON.stringify(this.identity), { flag: 'wx', mode: 0o600 });
+    let recorded = false;
     try {
+      let previous: Identity | undefined;
+      try { previous = readJson<Identity>(lock); }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+      if (sameProcess(previous)) return false;
+      // The marker is separate from the kernel lock. Other broker versions read it during ownership claims.
+      atomicJson(this.options.dir, 'broker.lock', this.identity);
+      recorded = true;
       unlink(this.path('broker.sock'));
       const old = readJson<BrokerStatus>(this.path('broker.json'));
-      await stopStaleGroup(old?.agy ?? old?.broker);
+      await stopStaleGroup(old?.broker ?? old?.agy);
       this.models = old?.models;
       this.modelsAt = old?.modelsAt;
       // Keep stale session reservations visible until the previous agent has stopped.
@@ -139,12 +145,13 @@ export class Broker {
       this.persist();
       await this.restoreListener();
       this.persist();
+      this.unlock = unlock;
       return true;
     } catch (error) {
       this.log('Start or bind broker', error);
-      unlink(lock);
+      if (recorded) unlink(lock);
       throw error;
-    }
+    } finally { if (!this.unlock) unlock(); }
   }
   private log(operation: string, error: unknown): void {
     const code = (error as NodeJS.ErrnoException)?.code;
@@ -563,9 +570,8 @@ export class Broker {
       for (const host of this.hosts) host.socket.destroySoon();
       try { atomicJson(this.options.dir, 'broker.json', this.status()); }
       catch (error) { this.log('Persist final broker state', error); }
-      for (const file of ['broker.lock']) {
-        try { unlink(this.path(file)); } catch (error) { this.log(`Remove ${file}`, error); }
-      }
+      try { unlink(this.path('broker.lock')); } catch (error) { this.log('Remove broker.lock', error); }
+      finally { this.unlock?.(); this.unlock = undefined; }
     });
   }
 }
