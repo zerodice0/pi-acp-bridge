@@ -13,7 +13,6 @@ export interface PublicQuota {
   fetchedAt: number;
   groups: { id: string; label: string; remainingFraction: number; resetAt?: number }[];
   error?: string;
-  errorAt?: number;
 }
 
 export function publicQuota(snapshot?: QuotaSnapshot, failure?: QuotaFailure): PublicQuota | undefined {
@@ -32,7 +31,7 @@ export function publicQuota(snapshot?: QuotaSnapshot, failure?: QuotaFailure): P
       return { id, label, remainingFraction: bucket.remaining_fraction, ...(Number.isFinite(resetAt) ? { resetAt } : {}) };
     });
   });
-  return { fetchedAt: snapshot.at, groups, ...(failure ? { error: failure.message, errorAt: failure.at } : {}) };
+  return { fetchedAt: snapshot.at, groups, ...(failure ? { error: failure.message } : {}) };
 }
 
 class MissingQuotaGroups extends Error {}

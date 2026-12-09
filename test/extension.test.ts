@@ -38,7 +38,7 @@ function setup(t: TestContext) {
       return request.reply;
     };
   };
-  return { ...env, exe, dir, emit, versionCalls, state: () => readJson<BrokerStatus>(join(dir, 'broker.json')) };
+  return { ...env, home, exe, dir, emit, versionCalls, state: () => readJson<BrokerStatus>(join(dir, 'broker.json')) };
 }
 
 test('hello checks the broker executable identity and reuses its own probe until the file changes', t => {
@@ -69,6 +69,21 @@ test('hello checks the broker executable identity and reuses its own probe until
 
   unlinkSync(env.exe);
   assert.deepEqual(hello(), { id: 'agy', available: false, reason: 'agy executable not found' });
+  assert.equal(env.versionCalls(), 2);
+});
+
+test('hello retries a timed-out version probe without an executable change', t => {
+  const env = setup(t);
+  const emit = env.emit();
+  const hang = join(env.home, 'hang-version');
+  writeFileSync(hang, '');
+  const identity = executableFile(env.exe).identity;
+  assert.deepEqual(emit(HELLO).agents[0], { id: 'agy', available: false, reason: 'agy --version failed' });
+  assert.equal(env.versionCalls(), 1);
+  unlinkSync(hang);
+  assert.deepEqual(executableFile(env.exe).identity, identity);
+  assert.deepEqual(emit(HELLO).agents[0], { id: 'agy', available: true, agentVersion: '1.0.0' });
+  assert.equal(emit(HELLO).agents[0].available, true);
   assert.equal(env.versionCalls(), 2);
 });
 
@@ -123,7 +138,7 @@ test('a pi session without a host requests quota refresh and hello shows persist
     refresh();
     const failure = await until(() => env.state()?.quotaError, 'next quota failure persisted');
     assert.ok(failure.at > snapshot.at);
-    assert.deepEqual(agent().quota, { ...initial.quota, error: 'agy usage failed', errorAt: failure.at });
+    assert.deepEqual(agent().quota, { ...initial.quota, error: 'agy usage failed' });
     assert.deepEqual(env.state()?.quota, snapshot);
     assert.doesNotMatch(readFileSync(join(env.dir, 'broker.json'), 'utf8'), /fixture (stderr|account)/);
 
@@ -142,15 +157,22 @@ test('a pi session without a host requests quota refresh and hello shows persist
   }
 });
 
-test('refresh uses the existing freshness window and leaves no broker connection open', async t => {
+test('repeated refresh uses the freshness window without postponing broker idle exit', async t => {
   const env = setup(t);
   const emit = env.emit();
-  const broker = await env.connect(undefined, { dir: env.dir, command: env.exe, idleMs: 1_000 });
+  const idleMs = 500;
+  const broker = await env.connect(undefined, { dir: env.dir, command: env.exe, idleMs });
   const { broker: identity } = (await broker.status());
   try { assert.ok(await broker.quota()); }
   finally { broker.disconnect(); }
-  assert.deepEqual(emit(QUOTA_REFRESH), { version: 1, accepted: true });
-  await until(() => !sameProcess(identity), 'idle broker exits after refresh disconnect');
+  let accepted = 0;
+  await until(async () => {
+    if (!sameProcess(identity)) return true;
+    if (emit(QUOTA_REFRESH).accepted) accepted++;
+    await sleep(50);
+    return false;
+  }, 'idle broker exits while refresh requests are still being sent', 4 * idleMs);
+  assert.ok(accepted >= 2);
   assert.equal(readFileSync(join(env.dir, 'fake.jsonl'), 'utf8').trim().split('\n').length, 1);
   assert.deepEqual(emit(QUOTA_REFRESH), { version: 1, accepted: false, reason: 'broker not running' });
   await assert.rejects(BrokerClient.connect({ dir: env.dir, start: false }));

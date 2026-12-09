@@ -38,6 +38,7 @@ export interface BrokerEvents {
   stopping?: () => void;
 }
 const entry = fileURLToPath(new URL('./launch.mjs', import.meta.url));
+const MAX_HANDSHAKE_MS = 500;
 export const brokerDirectory = () => join(homedir(), '.cache', 'pi-acp-bridge', `broker-v${PROTOCOL}`);
 
 // Used for a synchronous, best-effort decision before making a socket request.
@@ -69,7 +70,7 @@ export class BrokerClient {
   private ready = false;
   private readonly handshake: Promise<void>;
 
-  private constructor(socket: Socket, events: BrokerEvents) {
+  private constructor(socket: Socket, events: BrokerEvents, quotaOnly: boolean) {
     this.socket = socket;
     this.events = events;
     const greeting = Promise.withResolvers<void>();
@@ -89,11 +90,11 @@ export class BrokerClient {
       this.socket.destroy();
       if (this.ready) this.events.disconnect?.(cause);
     });
-    socket.once('connect', () => this.send({ hello: { protocol: PROTOCOL } }));
+    socket.once('connect', () => this.send({ hello: { protocol: PROTOCOL, ...(quotaOnly ? { quotaOnly: true } : {}) } }));
   }
-  private static async connectOnce(path: string, events: BrokerEvents, timeoutMs: number): Promise<BrokerClient> {
+  private static async connectOnce(path: string, events: BrokerEvents, timeoutMs: number, quotaOnly = false): Promise<BrokerClient> {
     const socket = createConnection(path);
-    const client = new BrokerClient(socket, events);
+    const client = new BrokerClient(socket, events, quotaOnly);
     const timer = setTimeout(() => socket.destroy(), timeoutMs);
     try { await client.handshake; return client; }
     finally { clearTimeout(timer); }
@@ -109,7 +110,7 @@ export class BrokerClient {
     let launchAt = -Infinity;
     let attempts = 0;
     while (true) {
-      try { return await BrokerClient.connectOnce(socket, events, Math.max(1, Math.min(500, deadline - performance.now()))); }
+      try { return await BrokerClient.connectOnce(socket, events, Math.max(1, Math.min(MAX_HANDSHAKE_MS, deadline - performance.now()))); }
       catch (error) {
         if (!start || error instanceof RpcProtocolMismatch) throw error;
         const now = performance.now();
@@ -175,7 +176,10 @@ export class BrokerClient {
   static statuses(root = dirname(brokerDirectory())): BrokerStatus[] { return brokerStatuses(root); }
   quota(timeoutMs?: number): Promise<QuotaSnapshot | null> { return this.call('quota', {}, timeoutMs) as Promise<QuotaSnapshot | null>; }
   static async requestQuotaRefresh(dir: string): Promise<void> {
-    const client = await BrokerClient.connect({ dir, start: false });
+    const socket = join(dir, 'broker.sock');
+    checkSocketPath(socket, 'Broker');
+    checkNativeSupport();
+    const client = await BrokerClient.connectOnce(socket, {}, MAX_HANDSHAKE_MS, true);
     try {
       // This connection has no other requests. Flush the frame without waiting for usage to finish.
       client.send({ id: 1, method: 'quota', params: {} });

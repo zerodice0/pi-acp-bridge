@@ -41,7 +41,7 @@ export interface BrokerStatus {
   models?: AgentModels;
   modelsAt?: string;
 }
-interface Host { socket: Socket; wire: JsonLines; ready: boolean }
+interface Host { socket: Socket; wire: JsonLines; ready: boolean; quotaOnly?: boolean }
 interface Session { host: Host; acp: AcpClient; runId: string; prompts: number; hash?: string; requests: AbortController; opening?: boolean; closing?: Promise<void> }
 interface Approval { id: RpcId; sessionId: string; host: Host; acp: AcpClient; params: Data; timer: NodeJS.Timeout; question: boolean }
 const BIND_RETRY_MS = 250;
@@ -102,7 +102,7 @@ export class Broker {
   private bindRetry?: NodeJS.Timeout;
   private bound = false;
   private probingIdle = false;
-  private acceptCount = 0;
+  private hostHelloCount = 0;
   private stopping?: Promise<void>;
   private unlock?: () => void;
   private readonly quota: Quota;
@@ -219,9 +219,6 @@ export class Broker {
   }
   private accept(socket: Socket): void {
     if (this.stopping) { socket.destroy(); return; }
-    this.acceptCount++;
-    if (this.idle) clearTimeout(this.idle);
-    this.idle = undefined;
     const host: Host = { socket, ready: false, wire: new JsonLines(socket, socket,
       message => this.receive(host, message), () => { this.drop(host); socket.destroy(); }) };
     this.hosts.add(host);
@@ -233,14 +230,23 @@ export class Broker {
   }
   private receive(host: Host, message: Data): void {
     if (!host.ready) {
-      if (object(message.hello).protocol !== PROTOCOL) {
+      const hello = object(message.hello);
+      if (hello.protocol !== PROTOCOL) {
         host.socket.end(`${JSON.stringify({ hello: { protocol: PROTOCOL }, error: 'Incompatible broker protocol version' })}\n`);
         return;
       }
+      host.quotaOnly = hello.quotaOnly === true;
       host.ready = true;
+      // Wait for the greeting to distinguish a host from a refresh that must not reset the idle deadline.
+      if (!host.quotaOnly) {
+        this.hostHelloCount++;
+        if (this.idle) clearTimeout(this.idle);
+        this.idle = undefined;
+      }
       this.send(host, { hello: { protocol: PROTOCOL } });
       return;
     }
+    if (host.quotaOnly && message.method !== 'quota') { host.socket.destroy(); return; }
     if (message.method === 'answer') { this.answer(host, object(message.params)); return; }
     if (!rpcId(message.id)) return;
     const id = message.id;
@@ -415,7 +421,7 @@ export class Broker {
     const acp = this.acp;
     this.acp = undefined;
     await this.retire(acp);
-    if (this.hosts.size && !this.stopping) await this.agent().catch(() => undefined);
+    if (this.hasSessionHost() && !this.stopping) await this.agent().catch(() => undefined);
   }
   private retire(acp: AcpClient): Promise<void> {
     this.retiring = acp.shutdown().then(() => this.clearGroup()).finally(() => {
@@ -543,24 +549,28 @@ export class Broker {
     try { atomicJson(this.options.dir, 'broker.json', this.status()); return true; }
     catch (error) { this.log('Persist broker state', error); return false; }
   }
+  private hasSessionHost(): boolean {
+    for (const host of this.hosts) if (host.ready && !host.quotaOnly) return true;
+    return false;
+  }
   private armIdle(): void {
-    if (!this.bound || this.hosts.size || this.sessions.size || this.idle || this.stopping || this.probingIdle) return;
+    if (!this.bound || this.hasSessionHost() || this.sessions.size || this.idle || this.stopping || this.probingIdle) return;
     this.idle = setTimeout(() => { this.background('Probe broker idle state', this.onIdle()); }, this.options.idleMs ?? 600_000);
   }
   private async onIdle(): Promise<void> {
     this.idle = undefined;
-    if (this.hosts.size || this.sessions.size || this.stopping) return;
+    if (this.hasSessionHost() || this.sessions.size || this.stopping) return;
     this.probingIdle = true;
-    const accepted = this.acceptCount;
+    const accepted = this.hostHelloCount;
     try {
       unlink(this.path('broker.sock'));
       this.bound = false;
-      // Give connections already in the listen backlog time to reach the accept callback.
+      // Give connections already in the listen backlog time to send their greeting.
       if (this.options.idleRaceMs) await sleep(this.options.idleRaceMs);
       await nextPoll();
       await nextPoll();
       if (this.stopping) return;
-      if (accepted !== this.acceptCount || this.hosts.size || this.sessions.size) {
+      if (accepted !== this.hostHelloCount || this.hasSessionHost() || this.sessions.size) {
         this.unbind();
         await this.restoreListener();
       } else await this.stop();

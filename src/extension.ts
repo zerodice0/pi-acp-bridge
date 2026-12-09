@@ -47,12 +47,14 @@ function agentAvailability(cached?: BrokerStatus): Availability {
   if (localVersion && sameExecutable(identity, localVersion.identity)) return localVersion.result;
   const check = spawnSync(command, ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
     env: { PATH: process.env.PATH, HOME: homedir() } });
-  const result: Availability = { available: check.status === 0 };
+  const notFound = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT';
+  const result: Availability = { available: check.status === 0 && !check.error };
   if (result.available) {
     const found = check.stdout?.match(/\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
     if (found) result.agentVersion = found[1];
-  } else result.reason = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'agy executable not found' : 'agy --version failed';
-  localVersion = identity && sameExecutable(identity, executableFile(command).identity) ? { identity, result } : undefined;
+  } else result.reason = notFound ? 'agy executable not found' : 'agy --version failed';
+  localVersion = (result.available || notFound) && identity && sameExecutable(identity, executableFile(command).identity) ?
+    { identity, result } : undefined;
   return result;
 }
 
