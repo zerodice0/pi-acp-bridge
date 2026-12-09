@@ -1,0 +1,36 @@
+# pi-acp-bridge
+
+> 이 패키지는 [pi-subagents](https://www.npmjs.com/package/pi-subagents)와 별개의 패키지입니다. 그리고 pi를 ACP 에이전트로 노출하는 [`pi-acp`](https://github.com/svkozak/pi-acp) 계열 패키지와는 방향이 반대입니다: pi-acp-bridge는 pi가 ACP **클라이언트**가 되어 외부 ACP 에이전트를 부립니다.
+
+`pi-acp-bridge`는 [pi](https://pi.dev) 확장입니다. Antigravity CLI(`agy`) 같은 [ACP](https://agentclientprotocol.com) 에이전트를 pi의 **하위 에이전트**로 실행하고, 허용된 pi 도구를 MCP로 그 에이전트에 제공합니다.
+
+> **상태: 설계 단계입니다.** 아직 구현이 없습니다. 설계는 [docs/DESIGN.md](docs/DESIGN.md)에 있습니다.
+
+## 맡는 일
+
+1. **ACP 실행기:** `agy acp`를 자식 프로세스로 띄우고 세션을 관리합니다. 세션 생성(작업 폴더, MCP 서버), 프롬프트, 실행 중 steer, 취소, 세션 불러오기·재개, 모드 변경, 승인 요청 응답, 사용량 기록과 이벤트 로그를 맡습니다. 구조는 ACP 범용이지만, 처음에는 `agy`만 지원합니다.
+2. **도구 게이트웨이:** 허용된 pi 도구를 MCP 서버로 외부 에이전트에 제공합니다. 도구의 `annotations`(`readOnlyHint`, `destructiveHint` 등)와 역할 정책으로 승인 요청에 자동으로 답합니다.
+3. **공개 계약:** 다른 확장과는 `pi.events`로만 통신합니다. 이벤트 데이터에는 버전 필드가 있어 버전 불일치를 감지합니다. 다른 pi 확장은 이 패키지를 import하지 않습니다.
+
+특정 확장(pi-team, pi-autolearn, pi-mailbox 등)의 기능은 이 패키지에 넣지 않습니다. 각 확장이 맞출 규약은 [설계 문서](docs/DESIGN.md)에 있습니다.
+
+## 모델 provider가 아니라 하위 에이전트입니다
+
+이 확장은 `agy`를 pi의 모델 provider로 감싸지 않습니다(`registerProvider`를 쓰지 않습니다). `agy`는 자기 에이전트 루프를 그대로 실행하는 하위 에이전트로 동작하고, pi는 그 에이전트에게 작업을 맡기고 결과를 받습니다.
+
+- `agy` 하네스를 수정하거나 우회하지 않습니다. 사용자가 설치하고 로그인한 공식 `agy` 실행 파일을 지원되는 인터페이스(`agy acp`)로 실행합니다.
+- Antigravity의 OAuth 토큰이나 자격 증명을 읽거나 직접 쓰지 않습니다. 인증은 `agy`가 스스로 처리합니다.
+- [Google Antigravity 추가 약관](https://antigravity.google/terms/)은 자격 증명을 외부 도구에서 직접 쓰는 것과 하네스를 외부 에이전트 루프의 raw model proxy로 쓰는 것을 금지하고, 수정하지 않은 하네스를 ACP·헤드리스·MCP로 실행하거나 다른 하네스의 도구·하위 에이전트로 부르는 것을 허용합니다. 이 패키지는 허용된 방식만 씁니다. 약관은 바뀔 수 있으므로 사용 전에 직접 확인하세요.
+
+## 요구 사항
+
+- pi 1.8.x (설계와 실측 기준 버전입니다. 다른 버전은 아직 확인하지 않았습니다)
+- 공식 Antigravity CLI(`agy`)를 설치하고 `agy`에서 로그인을 마친 환경
+
+## 설치
+
+구현 전이라 아직 설치할 수 없습니다.
+
+## 라이선스
+
+MIT
