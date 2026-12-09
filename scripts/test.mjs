@@ -1,16 +1,18 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { groupMembers, processInfo, processesUnder, sameProcess, signal } from '../src/processes.ts';
+
+import { testTemp } from './test-temp.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const args = process.argv.slice(2);
 const tests = args.some(arg => arg.endsWith('.test.ts')) ? [] :
   readdirSync(new URL('../test/', import.meta.url)).filter(name => name.endsWith('.test.ts')).sort()
     .map(name => `test/${name}`);
-const scratch = mkdtempSync('/tmp/pab-');
+const scratch = testTemp('pab-', 'acp-XXXXXX', 'home', '.cache', 'pi-acp-bridge', 'broker-v1', 'broker.sock');
 const home = join(scratch, 'home');
 mkdirSync(home, { mode: 0o700 });
 const worker = spawn(process.execPath, ['--test', ...args, ...tests], {

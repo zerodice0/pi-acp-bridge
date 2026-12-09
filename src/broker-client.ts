@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { ACP_CLOSE_MS } from './acp.ts';
 import { brokerStatuses } from './broker.ts';
 import type { BrokerOptions, BrokerStatus } from './broker.ts';
-import { checkSocketPath, minimalEnv, privateDirectory, supportedOS, unsupportedOS } from './processes.ts';
+import { checkNativeSupport, checkSocketPath, minimalEnv, privateDirectory } from './processes.ts';
 import { Disconnected, JsonLines, object, PROTOCOL, Requests, rpcId, text } from './protocol.ts';
 import type { Data, PermissionReply, PromptResult, SessionHandle, SessionParams } from './protocol.ts';
 import type { QuotaSnapshot } from './quota.ts';
@@ -93,8 +93,8 @@ export class BrokerClient {
       timeoutMs = 10_000, start = true, ...settings } = options;
     const dir = resolve(location);
     const socket = join(dir, 'broker.sock');
-    if (!supportedOS) throw new Error(unsupportedOS);
     checkSocketPath(socket, 'Broker');
+    checkNativeSupport();
     const deadline = performance.now() + timeoutMs;
     let launchAt = -Infinity;
     let attempts = 0;

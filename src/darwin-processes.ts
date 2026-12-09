@@ -1,4 +1,4 @@
-import koffi from 'koffi';
+import { loadKoffi } from './native.ts';
 
 const PROC_PIDTBSDINFO = 3;
 const PROC_PIDVNODEPATHINFO = 9;
@@ -7,7 +7,7 @@ const PROC_UID_ONLY = 4;
 const SZOMB = 5;
 
 function load() {
-  const lib = koffi.load('/usr/lib/libSystem.B.dylib');
+  const lib = loadKoffi().load('/usr/lib/libSystem.B.dylib');
   return {
     info: lib.func('int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size)'),
     list: lib.func('int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int size)'),
@@ -26,21 +26,24 @@ export function darwinBootId(): string {
   return value;
 }
 
-export function darwinProcess(pid: number): { start: bigint; group: number } | undefined {
+export function darwinProcess(pid: number): { start: bigint; group: number; uid: number; zombie: boolean } | undefined {
   // proc_bsdinfo is the same on both 64-bit macOS architectures. ps lstart drops microseconds.
   const data = Buffer.alloc(136);
   if (native().info(pid, PROC_PIDTBSDINFO, 0, data, data.length) !== data.length) return;
-  if (data.readUInt32LE(4) === SZOMB || data.readUInt32LE(12) !== pid || data.readUInt32LE(20) !== process.getuid?.()) return;
+  if (data.readUInt32LE(12) !== pid) return;
   const seconds = data.readBigUInt64LE(120);
   const micros = data.readBigUInt64LE(128);
   const group = data.readUInt32LE(100);
-  if (seconds && micros < 1_000_000n && group) return { start: seconds * 1_000_000n + micros, group };
+  if (seconds && micros < 1_000_000n && group) {
+    return { start: seconds * 1_000_000n + micros, group, uid: data.readUInt32LE(20), zombie: data.readUInt32LE(4) === SZOMB };
+  }
 }
 
 export function darwinPids(group?: number): number[] {
   const type = group === undefined ? PROC_UID_ONLY : PROC_PGRP_ONLY;
   const value = group ?? process.getuid!();
   const list = native().list;
+  const koffi = loadKoffi();
   koffi.errno(0);
   const estimate = list(type, value, null, 0);
   if (estimate < 0 || (!estimate && koffi.errno())) throw new Error('Cannot enumerate macOS processes');

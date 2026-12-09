@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { BrokerClient } from '../src/broker-client.ts';
 import { groupMembers, processesUnder, readJson, sameProcess, signal, stopStaleGroup } from '../src/processes.ts';
 
+import { testTemp } from './test-temp.mjs';
+
 assert.ok(process.argv[2], 'Usage: npm run test:installed -- /path/to/pi');
 const pi = resolve(process.argv[2]);
 const root = fileURLToPath(new URL('..', import.meta.url));
-const tmp = realpathSync(mkdtempSync('/tmp/pabi-'));
-const agentDir = join(tmp, 'agent');
+const tmp = testTemp('pabi-', 'home', '.cache', 'pi-acp-bridge', 'broker-v1', 'broker.sock');
+const agentDir = join(realpathSync(tmp), 'agent');
 const pkgDir = join(agentDir, 'npm', 'node_modules', 'pi-acp-bridge');
 const home = join(tmp, 'home');
-const cwd = join(tmp, 'repo');
+const cwd = join(realpathSync(tmp), 'repo');
 const brokerDir = join(home, '.cache', 'pi-acp-bridge', 'broker-v1');
 const exeDir = join(home, '.local', 'bin');
 const logDir = join(cwd, 'run');
@@ -24,8 +26,8 @@ const session = join(logDir, 'session.jsonl');
 const fixture = name => join(root, 'test', 'fixtures', name);
 const env = { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, FIXTURE_EVENTS: events, BRIDGE_HELLO_PATH: helloPath };
 const children = new Map();
-function start(bin, args) {
-  const child = spawn(bin, args, { cwd, env, stdio: 'pipe' });
+function start(bin, args, childEnv = env) {
+  const child = spawn(bin, args, { cwd, env: childEnv, stdio: 'pipe' });
   const record = { child, stderr: '', error: undefined };
   children.set(child, record);
   child.on('error', error => { record.error = error; });
@@ -53,18 +55,21 @@ const exited = async record => {
 };
 try {
   for (const dir of [pkgDir, exeDir, cwd]) mkdirSync(dir, { recursive: true });
-  for (const name of ['package.json', 'src']) cpSync(join(root, name), join(pkgDir, name), { recursive: true });
-  // Stage only the runtime dependency and its prebuild; the host must borrow pi from the installed CLI.
-  const modules = join(pkgDir, 'node_modules');
-  for (const name of ['koffi', `@koromix/koffi-${process.platform}-${process.arch}`]) {
-    mkdirSync(resolve(modules, name, '..'), { recursive: true });
-    cpSync(join(root, 'node_modules', name), join(modules, name), { recursive: true });
-  }
-  assert.ok(!existsSync(join(modules, '@earendil-works')));
+  for (const name of ['package.json', 'package-lock.json', 'src']) cpSync(join(root, name), join(pkgDir, name), { recursive: true });
   symlinkSync(fixture('fake-agy.mjs'), join(exeDir, 'agy'));
   const installed = spawnSync(pi, ['install', pkgDir], { cwd, env, encoding: 'utf8', timeout: 15_000 });
   assert.equal(installed.status, 0, installed.stderr || String(installed.error ?? ''));
   assert.match(readFileSync(join(agentDir, 'settings.json'), 'utf8'), /pi-acp-bridge/);
+  const modules = join(pkgDir, 'node_modules');
+  assert.equal(existsSync(modules), false, 'pi local install should only register the path');
+  // Use the same npm flags as pi's Git installer; the host must still borrow pi from the installed CLI.
+  const dependencies = spawnSync('npm', ['install', '--omit=dev', '--legacy-peer-deps', '--no-audit', '--no-fund'], {
+    cwd: pkgDir, encoding: 'utf8', timeout: 60_000,
+  });
+  assert.equal(dependencies.status, 0, dependencies.stderr || String(dependencies.error ?? ''));
+  for (const name of Object.keys(readJson(join(pkgDir, 'package.json')).peerDependencies)) {
+    assert.ok(!existsSync(join(modules, name)), `Unexpected peer installed: ${name}`);
+  }
   const probe = join(tmp, 'probe.mjs');
   writeFileSync(probe, `import { writeFileSync } from 'node:fs';
   export default pi => pi.on('session_start', () => {
@@ -80,6 +85,31 @@ try {
   assert.equal(hostCommand?.[1], join(pkgDir, 'src', 'launch.mjs'));
   cli.child.stdin.end();
   await exited(cli);
+
+  const prebuilt = join(modules, '@koromix');
+  const parked = join(modules, 'parked-koffi-prebuild');
+  renameSync(prebuilt, parked);
+  try {
+    const unavailablePath = join(cwd, 'unavailable.json');
+    const unavailable = start(pi, ['--offline', '--mode', 'rpc', '--no-session', '-e', join(pkgDir, 'src', 'extension.ts'), '-e', probe],
+      { ...env, PI_CODING_AGENT_DIR: join(tmp, 'isolated-agent'), BRIDGE_HELLO_PATH: unavailablePath });
+    await until(() => existsSync(unavailablePath), 'hello with the Koffi prebuild removed', unavailable);
+    const reply = readJson(unavailablePath);
+    assert.equal(reply.version, 1);
+    assert.equal(reply.agents?.[0]?.available, false);
+    assert.match(reply.agents?.[0]?.reason, /Cannot load the Koffi native runtime/);
+    assert.deepEqual(reply.hostCommand, []);
+    unavailable.child.stdin.end();
+    await exited(unavailable);
+
+    const brokerOptions = Buffer.from(JSON.stringify({ dir: brokerDir, command: fixture('fake-agy.mjs'), args: [] })).toString('base64url');
+    for (const args of [hostCommand.slice(1), [hostCommand[1], 'broker', brokerOptions]]) {
+      const failed = spawnSync(hostCommand[0], args, { cwd, env, encoding: 'utf8', timeout: 5_000 });
+      assert.equal(failed.status, 1, failed.stderr || String(failed.error ?? ''));
+      assert.match(failed.stderr, /Cannot load the Koffi native runtime/);
+    }
+    console.log('Missing Koffi prebuild: pi stayed usable, hello reported unavailable, and broker and host failed clearly');
+  } finally { renameSync(parked, prebuilt); }
 
   const host = start(hostCommand[0], [...hostCommand.slice(1), '-e', fixture('host-driver.mjs'), '--cwd', cwd, '--session', session]);
   await until(() => rows(events).some(row => row.kind === 'host'), 'installed host startup', host);

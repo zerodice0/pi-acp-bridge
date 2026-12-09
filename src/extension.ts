@@ -14,7 +14,7 @@ import { Gateway, selectTools } from './gateway.ts';
 import { configOption, EFFORTS, normalizeModel } from './models.ts';
 import type { Effort } from './models.ts';
 import { piHostInstallation } from './pi-installation.ts';
-import { atomicJson, privateDirectory, readJson, supportedOS, unsupportedOS } from './processes.ts';
+import { atomicJson, checkNativeSupport, privateDirectory, readJson, supportedOS, unsupportedOS } from './processes.ts';
 import { list, object, PROTOCOL, text } from './protocol.ts';
 import type { Data } from './protocol.ts';
 import { readOwnership, Run } from './run.ts';
@@ -160,7 +160,10 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     let hostCommand: string[] = [];
     if (!supportedOS) agent.reason = unsupportedOS;
     else {
-      try { hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)]; }
+      try {
+        checkNativeSupport();
+        hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)];
+      }
       catch (error) { agent.reason = errors(error); }
       if (hostCommand.length) {
         const check = spawnSync(agentPath(), ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
@@ -294,17 +297,22 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     handler: async (args, ctx) => {
       const action = args.trim();
       const render = (message: string) => ctx.hasUI ? ctx.ui.notify(message, 'info') : process.stdout.write(`${message}\n`);
-      const running = supportedOS ? statuses() : [];
+      if (action !== 'status' && action !== 'stop') { render('Usage: /acp-bridge status|stop'); return; }
+      let running: BrokerStatus[];
+      try {
+        checkNativeSupport();
+        running = statuses();
+      } catch (error) { render(errors(error)); return; }
       if (action === 'status') {
         render(running.length ? JSON.stringify(running) : 'No ACP bridge broker is running');
-      } else if (action === 'stop') {
+      } else {
         const results = await Promise.allSettled(running.map(async status => {
           const client = await BrokerClient.connect({ start: false, dir: join(dirname(brokerDirectory()), `broker-v${status.protocol}`) });
           try { await client.stopBroker(); } finally { client.disconnect(); }
         }));
         render(results.some(result => result.status === 'rejected') ? 'Could not stop all ACP bridge brokers' :
           running.length ? 'ACP bridge stop requested' : 'No ACP bridge broker is running');
-      } else render('Usage: /acp-bridge status|stop');
+      }
     },
   });
 }

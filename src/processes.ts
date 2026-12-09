@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import koffi from 'koffi';
+import { loadKoffi } from './native.ts';
 import { darwinBootId, darwinCwd, darwinPids, darwinProcess } from './darwin-processes.ts';
 
 export interface Identity { pid: number; start: string; group: number }
@@ -26,7 +26,7 @@ export function processInfo(pid: number): Identity | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fff_ffff || !supportedOS) return;
   if (process.platform === 'darwin') {
     const info = darwinProcess(pid);
-    if (info) return { pid, start: `${bootId()}:${info.start}`, group: info.group };
+    if (info && !info.zombie && info.uid === process.getuid?.()) return { pid, start: `${bootId()}:${info.start}`, group: info.group };
     return;
   }
   try {
@@ -66,11 +66,22 @@ export function processesUnder(dir: string): Identity[] {
 }
 export async function stopStaleGroup(agy?: Identity): Promise<void> {
   const boot = bootId();
-  if (!agy || !boot || !Number.isSafeInteger(agy.group) || agy.group < 2 ||
+  if (!agy || !boot || !Number.isSafeInteger(agy.group) || agy.group < 2 || agy.group > 0x7fff_ffff ||
     !validStart(agy.start) || !agy.start.startsWith(`${boot}:`)) return;
   if (agy.group === processInfo(process.pid)?.group) throw new Error('Refusing to stop the current broker process group');
   const members = groupMembers(agy.group);
   const leader = processInfo(agy.group);
+  if (!leader && process.platform === 'darwin') {
+    // Inspect the leader without the ownership filter used to select signal targets.
+    // If libproc cannot inspect it, a successful probe or EPERM still means it can exist.
+    const unfiltered = darwinProcess(agy.group);
+    if (unfiltered) {
+      if (!unfiltered.zombie && unfiltered.group === agy.group) return;
+    } else {
+      try { process.kill(agy.group, 0); return; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return; }
+    }
+  }
   const recorded = processInfo(agy.pid);
   if (recorded && !sameProcess(agy) && recorded.group === agy.group) return;
   // A newer group leader means this numeric group ID was reused. With no leader,
@@ -108,19 +119,30 @@ export function minimalEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     /^(PATH|HOME|LANG|LANGUAGE|LC_[A-Z_]+|TZ|USER|LOGNAME|SHELL|XDG_[A-Z_]+)$/.test(key)));
 }
 
-const bindFlock = () => koffi.load(null).func('int flock(int fd, int operation)');
+const bindFlock = () => loadKoffi().load(null).func('int flock(int fd, int operation)');
 let flock: ReturnType<typeof bindFlock> | undefined;
+export function checkNativeSupport(): void {
+  if (!supportedOS) throw new Error(unsupportedOS);
+  loadKoffi();
+  try {
+    flock ??= bindFlock();
+    if (process.platform === 'darwin') bootId();
+  } catch (cause) {
+    throw new Error('Cannot initialize the native process and file-lock APIs', { cause });
+  }
+}
 // Hold the descriptor in this process so the kernel releases the lock even on SIGKILL.
 // Keep the inode in place: unlinking a held lock would let another opener lock a new inode.
 export function tryFileLock(file: string, directory = false): (() => void) | undefined {
-  if (!supportedOS) throw new Error(unsupportedOS);
-  flock ??= bindFlock();
+  checkNativeSupport();
+  const lock = flock!;
+  const koffi = loadKoffi();
   const flags = fsConstants.O_NOFOLLOW | (directory ? fsConstants.O_RDONLY | fsConstants.O_DIRECTORY : fsConstants.O_CREAT | fsConstants.O_RDWR);
   const fd = openSync(file, flags, 0o600);
   let acquired = false;
   try {
     // LOCK_EX | LOCK_NB on Linux and macOS.
-    while (flock(fd, 2 | 4) !== 0) {
+    while (lock(fd, 2 | 4) !== 0) {
       const err = koffi.errno();
       if (err === koffi.os.errno.EINTR) continue;
       if (err === koffi.os.errno.EWOULDBLOCK || err === koffi.os.errno.EAGAIN) return;

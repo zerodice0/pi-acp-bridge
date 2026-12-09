@@ -55,6 +55,37 @@ test('stale group cleanup ignores a live PID and group with a different start id
   assert.ok(sameProcess(identity));
 });
 
+if (process.platform === 'darwin') test('stale group cleanup preserves members when the macOS leader is inaccessible', async t => {
+  const env = temporary(t);
+  const leader = spawn(process.execPath, ['--eval', `
+    const child = require('node:child_process').spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    console.log(child.pid); setInterval(() => {}, 1000);
+  `], { detached: true, cwd: env.dir, stdio: ['ignore', 'pipe', 'ignore'] });
+  const recorded = processInfo(leader.pid!)!;
+  env.track(recorded);
+  const member = await new Promise<number>(resolve => leader.stdout!.once('data', chunk => resolve(Number(String(chunk).trim()))));
+  const memberIdentity = processInfo(member)!;
+  env.track(memberIdentity);
+  assert.equal(memberIdentity.group, recorded.group);
+  const exited = new Promise(resolve => leader.once('exit', resolve));
+  leader.kill('SIGKILL');
+  await exited;
+  assert.equal(processInfo(recorded.pid), undefined);
+  // Simulate an inaccessible replacement without launching any process as another user.
+  const kill = process.kill;
+  const probe = t.mock.method(process, 'kill', (pid: number, sig?: NodeJS.Signals | number) => {
+    if (pid === recorded.pid && sig === 0) throw Object.assign(new Error('Permission denied'), { code: 'EPERM' });
+    return kill(pid, sig);
+  });
+  try {
+    await stopStaleGroup(recorded);
+    assert.ok(probe.mock.calls.some(({ arguments: args }) => args[0] === recorded.pid && args[1] === 0));
+    assert.ok(sameProcess(memberIdentity));
+  } finally { probe.mock.restore(); }
+  await stopStaleGroup(recorded);
+  assert.equal(sameProcess(memberIdentity), false);
+});
+
 test('ownership lock serializes independent processes and releases on SIGKILL', async t => {
   const env = temporary(t);
   const module = new URL('../src/processes.ts', import.meta.url).href;
