@@ -181,7 +181,7 @@ async function gatewayWrite(t: TestContext, args: Data, exposeTools = ['write_fi
   return { path: join(env.cwd, path), reply, status, updates };
 }
 
-test('gateway writes an in-workspace file with valid arguments and no ACP approval', async t => {
+test('gateway runs an exposed tool with valid arguments and writes the file', async t => {
   const content = 'Fixture content: first line\nSecond line\n';
   const { path, reply, status, updates } = await gatewayWrite(t, { content });
   assert.deepEqual(reply.result, { content: [{ type: 'text', text: 'Written' }], isError: false });
