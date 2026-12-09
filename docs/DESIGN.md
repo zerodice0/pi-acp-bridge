@@ -1,6 +1,6 @@
 # pi-acp-bridge 설계
 
-상태: **초안.** 실행 구조(4.1절 C': 구성원마다 도구 호스트, `agy acp`는 자동 실행되는 공유 브로커에서 공유)는 2026-12-09 사용자가 확정했습니다. 8절의 Q1~Q7은 같은 날 정해졌고 사전 실측(P0) 결과도 반영했습니다. P0에서 새로 생긴 Q8(읽기 전용 정책)이 남아 있으며, 문서 전체를 승인받기 전에는 구현하지 않습니다.
+상태: **초안.** 실행 구조(4.1절 C': 구성원마다 도구 호스트, `agy acp`는 자동 실행되는 공유 브로커에서 공유)는 2026-12-09 사용자가 확정했습니다. 8절의 Q1~Q8도 같은 날 모두 정해졌고 사전 실측(P0) 결과도 반영했습니다. 문서 전체를 승인받기 전에는 구현하지 않습니다.
 
 이 문서에서 「실측」은 pi 1.8.0과 Antigravity CLI(`agy`) 1.5.27을 Linux 호스트에서 직접 실행해 확인한 사실이고, 「미확인」은 아직 실행해 보지 않은 사실입니다. 경로는 `~`, `<cwd>`, `<run>` 같은 자리표시자로 적습니다.
 
@@ -16,7 +16,7 @@
 ### 1.2 pi-acp-bridge가 맡는 일
 
 1. **ACP 실행기:** 호스트 전체에서 공유하는 `agy acp`를 공유 브로커로 자동 실행하고, 구성원별 세션을 관리합니다. `session/new`(cwd, mcpServers), `session/prompt`, 실행 중 steer, `session/cancel`, `session/load`·`session/resume`, `session/set_mode`, 승인 요청 응답, usage 기록, 이벤트 로그를 맡습니다. 구조는 ACP 범용으로 두되 처음에는 `agy`만 지원합니다.
-2. **도구 게이트웨이:** 허용된 pi 도구를 MCP로 외부 에이전트에 제공하고, 도구의 `annotations`와 호출자가 넘긴 정책으로 승인 요청에 답합니다.
+2. **도구 게이트웨이:** 허용된 pi 도구를 MCP로 외부 에이전트에 제공하고, 호출자가 넘긴 정책으로 승인 요청에 답합니다.
 3. **헤드리스 호스트와 공유 브로커:** 구성원마다 도구를 실행하는, 모델을 부르지 않는 pi 프로세스와, `agy acp`를 가진 호스트 전체의 브로커 프로세스입니다. 이 항목은 원래 합의한 두 가지에 더해 이 문서가 정한 것입니다(4.1절, 4.10절).
 4. **공개 계약:** 다른 확장과는 `pi.events`로만 통신하고, 이벤트 데이터에 계약 버전을 넣습니다(5절).
 
@@ -73,7 +73,7 @@
 | `plan` 모드 | 읽기 전용 경계가 아닙니다. `plan`에서도 작업 폴더 안의 파일 편집이 승인 없이 적용됐습니다. 터미널 명령은 승인 요청이 와서 거부할 수 있었습니다(P0 실측). |
 | 시스템 프롬프트 추가 | `session/new`의 `params._meta.antigravity.systemPrompt.append`에 문자열을 넣으면 지시가 반영됩니다(P0 실측). |
 | 질문(elicitation) | `initialize`에 `clientCapabilities.elicitation: {"form": {}}`를 선언하면 `elicitation/create`(form 모드, `requestedSchema`에 선택지)가 옵니다. `{"action":"decline"}`으로 답하면 에이전트가 질문을 건너뛰고 턴을 마칩니다(P0 실측). |
-| 작업 폴더 설정 | 작업 폴더의 `.agents/settings.json`에 둔 허용 규칙은 ACP 승인 요청을 없애지 못했습니다. 공식 문서상 CLI 허용 목록은 전역 설정 파일에 둡니다. 전역 규칙과 `agy --settings <파일> acp`의 규칙이 ACP에 적용되는지는 미확인입니다(P0). |
+| 권한 규칙 | 작업 폴더의 `.agents/settings.json`에 둔 허용 규칙은 ACP 승인 요청을 없애지 못했습니다. `agy --settings <파일> acp`로 넘긴 규칙도 마찬가지였습니다. 정확한 파일 경로의 `write_file` 거부 규칙을 넣어도 작업 폴더 안 편집은 승인 없이 적용됐고, 허용 규칙을 넣은 경로에도 승인 요청이 왔습니다(P0 실측). 작업 폴더 밖의 새 파일 쓰기는 `kind: "edit"`, `rawInput.Path`, `locations`가 담긴 승인 요청이 옵니다. 사용자 전역 설정의 규칙이 ACP에 적용되는지는 미확인입니다. |
 | MCP 서버 이름 | 같은 프로세스에서 다른 세션이 같은 이름의 MCP 서버를 넘기면 `agy`가 뒤의 이름을 `<이름>_<난수>`로 바꿔 부릅니다(P0 실측). |
 | 주의 | `agy plugin <하위 명령> --help`는 도움말 대신 명령을 실행합니다. 도움말은 `agy help <명령>`으로 봅니다. |
 
@@ -215,25 +215,22 @@
 **게이트웨이 도구(`rawInput.ServerName`이 이 run의 브리지 MCP 서버인 요청)**
 
 1. 호출자가 노출하기로 한 도구가 아니면 거부합니다.
-2. 읽기 전용 정책이면, `annotations.readOnlyHint === true`이거나 호출자가 명시적으로 허용한 도구(예: 팀 우편, 교훈 기록)만 허용합니다.
-3. 나머지는 허용합니다. 노출 목록 자체가 역할 정책을 반영하기 때문입니다.
-4. 같은 검사를 MCP `tools/call`을 받을 때 한 번 더 합니다. 승인 요청 없이 호출이 오는 경우(사용자의 `agy` 설정에 허용 규칙이 있는 경우 등)에도 정책이 적용되게 하려는 것입니다.
+2. 나머지는 허용합니다. 노출 목록 자체가 역할 정책을 반영하기 때문입니다. 첫 버전에는 읽기 전용 정책이 없으므로(아래) 도구의 `annotations`로 판단하지 않고, 있으면 이벤트 로그에 함께 남기기만 합니다.
+3. 같은 검사를 MCP `tools/call`을 받을 때 한 번 더 합니다. 승인 요청 없이 호출이 오는 경우(사용자의 `agy` 설정에 허용 규칙이 있는 경우 등)에도 정책이 적용되게 하려는 것입니다.
 
 **`agy` 자체 도구(파일 편집, 터미널 등)**
 
 승인 요청이 오는 도구는 ACP의 `toolCall.kind`로 판단합니다.
 
-| 정책 | 허용 | 거부 |
-|---|---|---|
-| 쓰기 가능 | `read`, `search`, `think`, `fetch`, `edit`, `move`, `delete`, `execute` | `switch_mode`, `other` |
-| 읽기 전용 | `read`, `search`, `think`, `fetch` | `edit`, `delete`, `move`, `execute`, `switch_mode`, `other` |
+| 허용 | 거부 |
+|---|---|
+| `read`, `search`, `think`, `fetch`, `edit`, `move`, `delete`, `execute` | `switch_mode`, `other` |
 
-- **승인으로 막을 수 없는 것:** 작업 폴더 안의 파일 편집은 `default`와 `plan` 모드 모두에서 승인 요청 없이 적용됩니다(3.1절 P0 실측). 그래서 위 표의 `edit` 항목은 작업 폴더 밖 편집처럼 승인 요청이 올 때만 쓰이고, 작업 폴더 안 편집은 승인 정책으로 막을 수 없습니다. 터미널(`execute`)은 승인 요청이 와서 거부할 수 있습니다.
-- **쓰기 가능 정책:** 영향이 없습니다. 편집은 원래 허용할 것이었기 때문입니다.
-- **읽기 전용 정책:** 터미널은 승인 거부로 막을 수 있지만, 작업 폴더 안 편집은 막지 못합니다. 그래서 읽기 전용 정책을 어떻게 지킬지는 8절 Q8에서 정합니다. 그 전까지 읽기 전용 run은 시작 전과 끝난 뒤 cwd의 `git status --porcelain`을 비교하고, 실행 중에도 `kind: "edit"`인 `tool_call` 알림이 오면 바로 결과에 위반 경고를 기록합니다.
-- 읽기 전용 정책에도 쓸 수 있는 폴더를 `policy.writableDirs`로 줄 수 있습니다. pi-team의 읽기 전용 역할이 보고서 폴더에 파일을 쓰는 경우가 이것입니다. 편집 대상 경로(`locations`, `rawInput.Path`)를 실제 경로로 풀어, 모두 그 폴더 안에 있으면 위반으로 보지 않습니다.
+- **작업 폴더 안 편집은 승인으로 막을 수 없습니다.** `default`와 `plan` 모드, `--settings`로 넘긴 거부 규칙 모두에서 승인 요청 없이 적용됐습니다(3.1절 P0 실측). 터미널(`execute`)과 작업 폴더 밖 쓰기(`edit`)는 승인 요청이 와서 거부할 수 있습니다.
+- **읽기 전용 정책은 첫 버전에서 지원하지 않습니다(2026-12-09 사용자 결정, Q8).** `agy` run은 언제나 작업 폴더를 고칠 수 있는 run입니다. 검토·조사처럼 읽기 전용이 필요한 일은 기존 pi 역할이 맡습니다. 호출자가 `policy.readOnly: true`를 넘기면 run을 시작하지 않고 `reply.error`로 거절합니다. pi-team은 `agy` 역할을 쓰기 가능 역할로만 정의합니다.
+- 나중에 읽기 전용을 지원한다면, 작업 폴더 밖 쓰기에는 승인 요청이 오는 점을 이용해 작업 폴더의 임시 복사본에서 실행하거나 OS 격리(읽기 전용 마운트) 안에서 `agy`를 띄우는 방식을 검토합니다.
 - `--include-default-customizations=false`와 `--sandbox`는 `initialize`와 `session/new`는 그대로 되고, 보이는 명령 목록도 같았습니다(P0). 실제로 무엇을 제한하는지는 미확인이므로 첫 버전에서는 쓰지 않습니다. 공식 문서상 `--sandbox`는 터미널 제한이고 파일 편집 격리가 아닙니다.
-- 작업 폴더의 `.agents/settings.json`에 둔 허용 규칙은 ACP 승인 요청을 없애지 못했습니다(P0). 사용자 전역 설정의 허용 규칙이 ACP에서 승인 요청을 건너뛰게 하는지는 미확인이므로, 게이트웨이 도구는 MCP `tools/call`을 받을 때 정책을 한 번 더 검사합니다(위 4번).
+- 작업 폴더의 `.agents/settings.json`에 둔 허용 규칙은 ACP 승인 요청을 없애지 못했습니다(P0). 사용자 전역 설정의 허용 규칙이 ACP에서 승인 요청을 건너뛰게 하는지는 미확인이므로, 게이트웨이 도구는 MCP `tools/call`을 받을 때 정책을 한 번 더 검사합니다(위 3번).
 
 **질문(elicitation)**
 
@@ -308,7 +305,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 
 **확장이 맞출 규약**
 
-1. 도구에 `annotations`를 정확히 붙입니다. 없으면 MCP 기본값(읽기 전용 아님, 파괴적일 수 있음, 외부 접근)으로 취급되어 읽기 전용 정책에서 거부됩니다.
+1. 도구에 `annotations`를 붙이기를 권합니다(선택). 첫 버전은 노출 목록으로만 판단하고 `annotations`는 이벤트 로그에 남기기만 하지만, 나중에 읽기 전용 정책을 지원하면 이 값으로 판단합니다. 없으면 MCP 기본값(읽기 전용 아님, 파괴적일 수 있음, 외부 접근)으로 취급합니다.
 2. `ctx.hasUI === false`와 `PI_SUBAGENT_CHILD=1`에서도 도구가 동작합니다. 사람에게 물어야 하는 경우에는 기다리지 말고 설명이 담긴 오류를 돌려줍니다.
 3. 도구가 `ctx.model`에 기대지 않습니다(호스트에는 실제 모델이 없습니다).
 4. 도구 안에서 `ctx.executeTool()`을 부르지 않습니다. 부른다면 그 도구는 노출 대상이 될 수 없습니다.
@@ -318,8 +315,8 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 
 | 저장소 | 변경 |
 |---|---|
-| pi-team | ① preset 역할에 실행 백엔드 필드(예: `runtime: "acp:agy"`)와 `agy` 모델·추론 강도 표기를 더하고, 기본 preset에 `agy` 역할을 추가합니다. ② `runtime/` 아래에 acp 백엔드를 두고 `runtime/index.ts` 경계를 지킵니다(런처 분기, 호스트 실행, 구성원 확장의 agy 모드). ③ 호스트 안의 구성원 확장은 가상 모델 검사(`teamMember`의 `session_start`) 대신 `spec.json`에서 역할을 읽고, pi 턴을 시작하는 세 경로(우편의 `triggerTurn`, 제어 파일의 steer·follow-up, checkpoint)를 `run.control`로 바꾸며, `agent_settled`에서 `result.md`·상태를 쓰는 대신 브리지의 `end` 이벤트로 씁니다. 역할을 모델 ID에서 읽는 도구 가드(`memberToolGuard`)도 같은 값을 쓰게 합니다. ④ `team_send`, `team_inbox`, `team_wait`, `team_peers`에 `annotations`를 붙입니다. ⑤ 브리지가 없으면 `agy` 역할을 숨기고 이유를 보여 줍니다. ⑥ `member_status`·보드에 `agy` 구성원의 토큰과 할당량 정보를 보여 줍니다(4.8절). |
-| pi-autolearn | ① `lesson_search`에 `readOnlyHint: true, openWorldHint: false`, `lesson_record`에 `readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false`를 붙입니다(`delete`·`replace`가 있으므로 파괴적으로 표시). ② `hasUI=false`이고 vault가 정해지지 않은 경우, 도구가 설명이 담긴 오류를 돌려주는지 확인합니다. 프로젝트 판정은 `ctx.cwd`를 쓰므로 호스트 cwd가 구성원 cwd이면 바뀔 것이 없습니다. |
+| pi-team | ① preset 역할에 실행 백엔드 필드(예: `runtime: "acp:agy"`)와 `agy` 모델·추론 강도 표기를 더하고, 기본 preset에 쓰기 가능한 `agy` 역할을 추가합니다. 읽기 전용 `agy` 역할은 정의하지 못하게 합니다(Q8). ② `runtime/` 아래에 acp 백엔드를 두고 `runtime/index.ts` 경계를 지킵니다(런처 분기, 호스트 실행, 구성원 확장의 agy 모드). ③ 호스트 안의 구성원 확장은 가상 모델 검사(`teamMember`의 `session_start`) 대신 `spec.json`에서 역할을 읽고, pi 턴을 시작하는 세 경로(우편의 `triggerTurn`, 제어 파일의 steer·follow-up, checkpoint)를 `run.control`로 바꾸며, `agent_settled`에서 `result.md`·상태를 쓰는 대신 브리지의 `end` 이벤트로 씁니다. 역할을 모델 ID에서 읽는 도구 가드(`memberToolGuard`)도 같은 값을 쓰게 합니다. ④ `team_send`, `team_inbox`, `team_wait`, `team_peers`에 `annotations`를 붙입니다(선택). ⑤ 브리지가 없으면 `agy` 역할을 숨기고 이유를 보여 줍니다. ⑥ `member_status`·보드에 `agy` 구성원의 토큰과 할당량 정보를 보여 줍니다(4.8절). |
+| pi-autolearn | ① (선택) `lesson_search`에 `readOnlyHint: true, openWorldHint: false`, `lesson_record`에 `readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false`를 붙입니다(`delete`·`replace`가 있으므로 파괴적으로 표시). ② `hasUI=false`이고 vault가 정해지지 않은 경우, 도구가 설명이 담긴 오류를 돌려주는지 확인합니다. 프로젝트 판정은 `ctx.cwd`를 쓰므로 호스트 cwd가 구성원 cwd이면 바뀔 것이 없습니다. |
 | pi-mailbox | 구성원에게 필요하지 않습니다. pi-mailbox는 자식 세션에서 동작하지 않고, 구성원 우편은 pi-team이 맡습니다. 메인 세션의 일관성을 위해 `annotations`만 붙이기를 권합니다(선택). |
 | pi-quota-panel, pi-term-overlay, pi-power-mode | 변경 없음. UI 기능이라 노출하지 않습니다. |
 
@@ -457,13 +454,10 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
   model?: string,                // 예: agy 모델 ID
   effort?: "low" | "medium" | "high" | "xhigh",
   policy: {
-    readOnly: boolean,
+    readOnly?: false,            // 첫 버전은 false만 받습니다. true면 거절(4.4절)
     exposeTools: string[],       // 노출할 pi 도구
-    alwaysAllowTools?: string[], // 읽기 전용이어도 허용할 도구(팀 우편, 교훈 기록 등)
-    writableDirs?: string[],     // 읽기 전용이어도 agy가 파일을 쓸 수 있는 폴더(보고서 폴더 등)
     allowOtherMcp?: { server: string; tools?: string[] }[], // 브리지 밖 MCP 서버 허용
     agentToolKinds?: { allow?: string[]; deny?: string[] }, // 4.4절 표를 바꿀 때
-    checkWorktreeUnchanged?: boolean,
   },
   logDir: string,                // acp-events.jsonl을 쓸 폴더
   sessionFile?: string,          // pi 형식 대화 기록을 쓸 파일
@@ -516,7 +510,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 | P2 게이트웨이·호스트 | 헤드리스 호스트, `runToolCall` 실행, MCP 중계와 소켓, pi 형식 세션 기록. 가짜 에이전트와 실제 pi 확장(교훈 도구)으로 시험합니다. | 없음 |
 | P3 실제 agy 시험 | 짧은 작업 몇 개로 도구 호출, steer, interrupt, resume을 확인합니다. | 사용자가 승인한 횟수만큼 |
 | P4 pi-team 연동 | 변경 요청을 pi-team 저장소 관리자에게 보내고, 연동 시험을 함께 합니다. | 사용자가 승인한 횟수만큼 |
-| P5 다른 확장 | pi-autolearn 등의 annotations 변경 요청 | 없음 |
+| P5 다른 확장 | pi-autolearn 등의 annotations 변경 요청(선택) | 없음 |
 
 ## 8. 사용자 결정 항목
 
@@ -538,11 +532,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
   11. 같은 프로세스에서 닫은 세션도 `resume`됩니다.
 - **Q6. pi 세션 형식 기록:** 결정됨(2026-12-09). 기록합니다(4.6절).
 - **Q7. 공유 브로커 운영:** 결정됨(2026-12-09). 유휴 10분 뒤 종료하고, `/acp-bridge status`·`/acp-bridge stop` 명령을 둡니다(4.10절).
-- **Q8. 읽기 전용 정책(새 질문):** 작업 폴더 안 편집은 승인으로 막을 수 없으므로(4.4절), 읽기 전용 agy 구성원을 어떻게 다룰지 정해야 합니다.
-  - (a) 첫 버전의 `agy` 역할은 쓰기 가능 역할 하나로만 두고, 읽기 전용 정책은 지원하지 않습니다(제안). 검토·조사처럼 읽기 전용이 필요한 일은 기존 pi 역할이 맡습니다.
-  - (b) 읽기 전용을 지원하되, 막지 않고 사후에 알립니다. 편집 알림과 `git status` 비교로 위반을 결과에 경고로 남깁니다.
-  - (c) 읽기 전용 run은 작업 폴더의 임시 복사본(작업 트리 사본)에서 실행해 원본을 보호합니다. 큰 저장소에서는 복사 비용이 들고, 커밋되지 않은 변경을 함께 옮기는 처리가 필요합니다.
-  - (d) 편집을 막는 `agy` 설정(전역이나 `--settings`의 거부 규칙)이 ACP에도 적용되는지 프롬프트 1~2회로 더 확인한 뒤, 읽기 전용 run만 그 설정을 가진 별도 `agy acp`에서 실행합니다.
+- **Q8. 읽기 전용 정책:** 결정됨(2026-12-09). 첫 버전의 `agy` 역할은 쓰기 가능 역할 하나로만 두고, 읽기 전용 정책은 지원하지 않습니다(4.4절). 편집을 막는 `agy` 설정을 별도 프로세스에 주는 방식은 P0 추가 실측(프롬프트 2회)에서 작업 폴더 안 편집을 막지 못해 제외했습니다.
 
 ## 부록 A. 헤드리스 호스트 비용 측정
 
