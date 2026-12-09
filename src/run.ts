@@ -4,6 +4,7 @@ import { BrokerClient } from './broker-client.ts';
 import type { BrokerEvents, ConnectOptions, IncomingRequest } from './broker-client.ts';
 import { approve, assertWritable } from './approval.ts';
 import type { ApprovalDecision, ApprovalPolicy } from './approval.ts';
+import { checkConfig } from './models.ts';
 import { EventLog } from './event-log.ts';
 import { atomicJson, privateDirectory, readJson } from './processes.ts';
 import { cancelled, Disconnected, list, object, RpcError, text } from './protocol.ts';
@@ -14,6 +15,7 @@ export type RunState = 'starting' | 'idle' | 'running' | 'awaiting_answer' | 're
 export type Ownership = Pick<SessionHandle, 'sessionId' | 'ownerSecret'>;
 export const readOwnership = (runDir: string): Ownership | undefined => readJson(join(runDir, 'acp-session.json'));
 export const CANCEL_DRAIN_MS = 2_000;
+const STOP_QUOTA_MS = 1_000;
 export const RECOVERY_PROMPT = 'The previous turn was interrupted by a connection loss. Continue from where you left off.';
 export interface RunOptions {
   runId: string;
@@ -23,6 +25,7 @@ export interface RunOptions {
   prompt?: string;
   policy: ApprovalPolicy;
   bridgeMcpServer?: string;
+  finishWhenIdle?: boolean;
   systemPromptAppend?: string;
   model?: string;
   effort?: 'low' | 'medium' | 'high' | 'xhigh';
@@ -36,16 +39,21 @@ export interface RunOptions {
 }
 export type RunEvent = { at: number; runId: string } & (
   | { type: 'state'; state: RunState; reason?: string }
-  | { type: 'session'; sessionId: string; agentVersion?: string }
+  | { type: 'session'; sessionId: string; agentVersion?: string; opened: 'new' | 'resume' | 'load' | 'new_after_resume_failed'; details: Data }
   | { type: 'update'; params: Data }
-  | { type: 'permission'; requestId: number; decision: 'allow' | 'reject' | 'cancelled'; reason: string }
+  | { type: 'permission'; requestId: number; callId?: string; decision: 'allow' | 'reject' | 'cancelled'; reason: string }
   | { type: 'question'; params: Data; answered: false }
   | { type: 'usage'; turn: Usage; total: Usage; stopReason: string }
   | { type: 'quota'; when: 'before' | 'after'; snapshot: QuotaSnapshot | null }
   | { type: 'notice'; message: string }
+  | { type: 'prompt'; value: string }
+  | { type: 'response'; usage: Usage; total: Usage }
+  | { type: 'control'; controlId: string; action: string; outcome: 'sent' | 'deferred' | 'dropped'; reason?: string }
+  | { type: 'done'; stopReason: string }
 );
 type EventInput = RunEvent extends infer E ? E extends RunEvent ? Omit<E, 'at' | 'runId'> : never : never;
-interface Steer { value: string; sequence: number; sends: number; waitFor?: number }
+interface Input { value: string; sequence: number; controlId?: string; action?: string }
+interface Steer extends Input { sends: number; waitFor?: number }
 interface Turn { pending: number; usage: Usage; lastSequence: number; stopReason: string; error?: Error }
 interface Answer { event: IncomingRequest; question: boolean }
 
@@ -74,7 +82,7 @@ export class Run {
   private control?: 'interrupt' | 'stop';
   private terminating?: Promise<void>;
   private readonly steers: Steer[] = [];
-  private readonly followUps: { value: string; sequence: number }[] = [];
+  private readonly followUps: Input[] = [];
   private steeringSupported = true;
   private sequence = 0;
   private answerEpoch = 0;
@@ -109,11 +117,13 @@ export class Run {
       const options = this.options;
       const params = this.sessionParams();
       let handle: SessionHandle | undefined;
+      let opened: Extract<RunEvent, {type: 'session'}>['opened'] = 'new';
       if (options.resume) {
-        try { handle = await this.call('session/resume', params, () => client.resume(options.runId, options.resume!, params)); }
+        try { opened = 'resume'; handle = await this.resume(client, options.resume, params); }
         catch {
-          try { handle = await this.call('session/load', params, () => client.load(options.runId, options.resume!, params)); }
+          try { opened = 'load'; handle = await this.call('session/load', params, () => client.load(options.runId, options.resume!, params)); }
           catch {
+            opened = 'new_after_resume_failed';
             this.emit({ type: 'notice', message: 'Previous session could not be resumed or loaded; starting a new session' });
             const value = [options.previousResult ? `Previous result:\n${options.previousResult}` : '', options.prompt ?? ''].filter(Boolean).join('\n\n');
             if (options.prompt !== undefined) initial.value = value;
@@ -121,9 +131,13 @@ export class Run {
           }
         }
       }
+      if (!options.resume && options.previousResult) {
+        opened = 'new_after_resume_failed';
+        initial.value = `Previous result:\n${options.previousResult}\n\n${initial.value}`;
+      }
       handle ??= await this.call('session/new', params, () => client.open(options.runId, params));
       if (ended(this.state) || this.control) return;
-      this.record(handle);
+      this.record(handle, opened);
       for (const params of this.earlyUpdates.splice(0)) if (params.sessionId === handle.sessionId) this.onUpdate(params);
       await this.configure(client, handle);
       if (ended(this.state) || this.control || this.generation !== connectionTag) return;
@@ -136,39 +150,48 @@ export class Run {
     this.quotaBefore ??= this.readQuota(client, 'before');
     if (interrupted) this.begin(RECOVERY_PROMPT, true);
     else {
-      const next = this.followUps.shift()?.value;
+      const next = this.followUps.shift();
       if (next === undefined) {
         this.setState('idle');
         this.pump();
-      } else this.begin(next);
+      } else this.begin(next.value, false, next);
     }
   }
-  steer(value: string): boolean {
+  steer(value: string, controlId?: string): boolean {
     if (ended(this.state) || this.control) return false;
-    if (this.state === 'idle') { this.begin(value); return true; }
-    if (!this.steeringSupported) return this.followUp(value);
-    this.steers.push({ value, sequence: ++this.sequence, sends: 0 });
+    const input = { value, sequence: ++this.sequence, controlId, action: 'steer', sends: 0 };
+    if (this.state === 'idle') { this.begin(value, false, input); return true; }
+    if (!this.steeringSupported) { this.defer(input, 'Steer is not supported'); this.queueFollowUp(input); return true; }
+    this.steers.push(input);
+    if (this.state !== 'running' || this.answers.size) this.defer(input, 'Waiting to send steer');
     this.pumpSteers();
     return true;
   }
-  followUp(value: string): boolean {
+  followUp(value: string, controlId?: string): boolean {
     if (ended(this.state) || this.control) return false;
-    this.queueFollowUp({ value, sequence: ++this.sequence });
+    const input = { value, sequence: ++this.sequence, controlId, action: 'followUp' };
+    if (this.state !== 'idle') this.defer(input, 'Waiting for the current turn');
+    this.queueFollowUp(input);
     this.pump();
     return true;
   }
+  private controlEvent(input: Input, outcome: 'sent' | 'deferred' | 'dropped', reason?: string): void {
+    if (input.controlId && input.action) this.emit({ type: 'control', controlId: input.controlId, action: input.action, outcome, reason });
+  }
+  private defer(input: Input, reason: string): void { this.controlEvent(input, 'deferred', reason); }
   interrupt(): Promise<void> { return this.end('interrupt'); }
   stop(): Promise<void> { return this.end('stop'); }
 
   private end(action: 'interrupt' | 'stop'): Promise<void> {
-    if (this.state === 'stopped' || this.state === 'failed' || (this.state === 'paused' && action === 'interrupt')) return Promise.resolve();
+    if (this.state === 'failed') return this.terminating ?? Promise.resolve();
+    if (this.state === 'stopped' || (this.state === 'paused' && action === 'interrupt')) return Promise.resolve();
     if (this.terminating) return this.terminating;
     this.control = action;
     this.discardQueues();
     for (const [id, answer] of this.answers) {
       try { answer.event.answer(answer.question ? { action: 'decline' } : cancelled()); } catch { /* Broker disconnected. */ }
       this.answers.delete(id);
-      this.emit({ type: 'permission', requestId: id, decision: 'cancelled', reason: 'Run interrupted' });
+      this.emit({ type: 'permission', requestId: id, callId: text(object(answer.event.params.toolCall).toolCallId), decision: 'cancelled', reason: 'Run interrupted' });
     }
     this.terminating = (async () => {
       const client = this.connection;
@@ -181,7 +204,7 @@ export class Run {
         try {
           drained = await Promise.race([
             this.call('session/cancel', {}, () => client.cancel(handle)).then(async () => { await done; return true; }),
-            sleep(CANCEL_DRAIN_MS, false, { signal: timer.signal }),
+            sleep(action === 'stop' ? 5_000 : CANCEL_DRAIN_MS, false, { signal: timer.signal }),
           ]);
           if (!drained) this.emit({ type: 'notice', message: 'ACP cancel deadline elapsed; closing the session' });
         } catch (error) { this.emit({ type: 'notice', message: `Could not finish cancelling the ACP session: ${safeMessage(error)}` }); }
@@ -190,8 +213,8 @@ export class Run {
           try { await this.call('session/close', {}, () => client.close(handle)); }
           catch (error) { this.emit({ type: 'notice', message: `Could not close the ACP session: ${safeMessage(error)}` }); }
         }
-        await this.quotaBefore;
-        await this.readQuota(client, 'after');
+        // A pending baseline query can share the broker's slow usage lookup; do not wait for it during shutdown.
+        await this.readQuota(client, 'after', STOP_QUOTA_MS);
       }
       this.generation++;
       client?.disconnect();
@@ -206,6 +229,7 @@ export class Run {
   private discardQueues(): void {
     if (this.steers.length || this.followUps.length) {
       this.emit({ type: 'notice', message: 'Discarded queued steers and follow-ups' });
+      for (const input of [...this.steers, ...this.followUps]) this.controlEvent(input, 'dropped', 'Run ended before sending');
       this.steers.length = this.followUps.length = 0;
     }
   }
@@ -235,16 +259,18 @@ export class Run {
     const current = text(object(handle.details.modes).currentModeId) ?? text(modeOption?.currentValue);
     if (current !== 'default') await this.call('session/set_mode', { modeId: 'default' }, () => client.setMode(handle, 'default'));
     const { model, effort } = this.options;
-    if (model) await this.call('session/set_config_option', { configId: 'model', value: model },
-      () => client.setConfigOption(handle, 'model', model));
+    if (model) checkConfig(handle.details, 'model', model);
+    const changed = model ? object(await this.call('session/set_config_option', { configId: 'model', value: model },
+      () => client.setConfigOption(handle, 'model', model))) : {};
+    if (effort) checkConfig(Array.isArray(changed.configOptions) ? changed : handle.details, 'thought_level', effort);
     if (effort) await this.call('session/set_config_option', { configId: 'thought_level', value: effort },
       () => client.setConfigOption(handle, 'thought_level', effort));
   }
-  private record(handle: SessionHandle): void {
+  private record(handle: SessionHandle, opened: Extract<RunEvent, {type: 'session'}>['opened']): void {
     this.log.protect({ ownerSecret: handle.ownerSecret });
     this._session = handle;
     atomicJson(this.options.runDir, 'acp-session.json', { sessionId: handle.sessionId, ownerSecret: handle.ownerSecret });
-    this.emit({ type: 'session', sessionId: handle.sessionId, agentVersion: handle.agentVersion });
+    this.emit({ type: 'session', sessionId: handle.sessionId, agentVersion: handle.agentVersion, opened, details: handle.details });
   }
   private async call<T>(method: string, params: Data, fn: () => Promise<T>): Promise<T> {
     this.log.write('send', { method, params });
@@ -258,8 +284,8 @@ export class Run {
       throw error;
     }
   }
-  private async readQuota(client: BrokerClient, when: 'before' | 'after'): Promise<void> {
-    try { this.emit({ type: 'quota', when, snapshot: await client.quota() }); }
+  private async readQuota(client: BrokerClient, when: 'before' | 'after', timeoutMs?: number): Promise<void> {
+    try { this.emit({ type: 'quota', when, snapshot: await client.quota(timeoutMs) }); }
     catch { /* Quota reporting must not prevent a run or its shutdown. */ }
   }
   private async connect(): Promise<BrokerClient> {
@@ -312,11 +338,11 @@ export class Run {
     const decision = approve(event.params, this.options.policy, this.options.bridgeMcpServer);
     void Promise.resolve().then(() => this.options.beforeApproval?.(event.params, decision)).then(() => {
       if (!this.answers.has(event.requestId)) return;
-      this.emit({ type: 'permission', requestId: event.requestId, decision: decision.decision, reason: decision.reason });
+      this.emit({ type: 'permission', requestId: event.requestId, callId: text(object(event.params.toolCall).toolCallId), decision: decision.decision, reason: decision.reason });
       this.finishAnswer(event.requestId, decision.reply);
     }, () => {
       if (!this.answers.has(event.requestId)) return;
-      this.emit({ type: 'permission', requestId: event.requestId, decision: 'reject', reason: 'Host approval callback failed' });
+      this.emit({ type: 'permission', requestId: event.requestId, callId: text(object(event.params.toolCall).toolCallId), decision: 'reject', reason: 'Host approval callback failed' });
       this.finishAnswer(event.requestId, approve(event.params, { readOnly: true, exposeTools: [] }).reply);
     });
   }
@@ -329,25 +355,26 @@ export class Run {
     this.expired(key, false);
   }
   private expired(key: number, timedOut = true): void {
-    if (!this.answers.delete(key)) return;
-    if (timedOut) this.emit({ type: 'permission', requestId: key, decision: 'reject', reason: 'Approval deadline elapsed' });
+    const answer = this.answers.get(key);
+    if (!answer || !this.answers.delete(key)) return;
+    if (timedOut) this.emit({ type: 'permission', requestId: key, callId: text(object(answer.event.params.toolCall).toolCallId), decision: 'reject', reason: 'Approval deadline elapsed' });
     this.answerEpoch++;
     if (this.turn && !this.answers.size) {
       this.setState('running');
       this.pumpSteers();
     }
   }
-  private begin(value: string, preserveMessage = false): void {
+  private begin(value: string, preserveMessage = false, input?: Input): void {
     if (!this.connection || !this._session || this.turn) return;
     const turn: Turn = { pending: 0, usage: {}, stopReason: 'end_turn', lastSequence: -1 };
     this.turn = turn;
     this.cancelDrain = Promise.withResolvers<void>();
     if (!preserveMessage) this._message = '';
     this.setState(this.answers.size ? 'awaiting_answer' : 'running');
-    this.sendPrompt(value);
+    this.sendPrompt(value, undefined, input);
     this.pumpSteers();
   }
-  private sendPrompt(value: string, steer?: Steer): void {
+  private sendPrompt(value: string, steer?: Steer, input = steer as Input | undefined): void {
     const turn = this.turn;
     const client = this.connection;
     const handle = this._session;
@@ -356,17 +383,25 @@ export class Run {
     const sentAnswerEpoch = this.answerEpoch;
     turn.pending++;
     if (steer) steer.sends++;
+    else {
+      if (input) this.controlEvent(input, 'sent');
+      this.emit({ type: 'prompt', value });
+    }
     void this.call('session/prompt', { prompt: value }, () => client.prompt(handle, value)).then(result => {
-      if (this.turn === turn) this.tally(turn, sequence, result);
+      if (this.turn !== turn) return;
+      if (steer) { this.controlEvent(steer, 'sent'); this.emit({ type: 'prompt', value }); }
+      this.tally(turn, sequence, result);
     }, cause => {
       if (this.turn !== turn) return;
       if (cause instanceof Disconnected) { this.onLoss(cause); return; }
       if (steer && !this.control) {
         if (cause instanceof RpcError && cause.code === -32603 && steer.sends <= 3) {
+          this.defer(steer, 'Waiting for ACP approval');
           steer.waitFor = sentAnswerEpoch;
           this.steers.push(steer);
           this.steers.sort((a, b) => a.sequence - b.sequence);
         } else {
+          this.defer(steer, 'Queued as a follow-up');
           this.emit({ type: 'notice', message: 'Steer was refused; queued it as a follow-up' });
           this.queueFollowUp(steer);
           if (!(cause instanceof RpcError) || cause.code !== -32603) {
@@ -386,6 +421,7 @@ export class Run {
     this.consecutiveLosses = 0;
     turn.usage = addUsage(turn.usage, result.usage);
     this._usage = addUsage(this._usage, result.usage);
+    this.emit({ type: 'response', usage: addUsage({}, result.usage), total: this._usage });
     if (sequence > turn.lastSequence) {
       turn.lastSequence = sequence;
       turn.stopReason = text(result.stopReason) ?? 'error';
@@ -400,20 +436,31 @@ export class Run {
     this.demoteSteers();
     this.setState('idle');
     this.pump();
+    if (this.options.finishWhenIdle && !this.turn && !this.control && this.state === 'idle') {
+      const client = this.connection;
+      const revision = this.sequence;
+      void (async () => {
+        await this.quotaBefore;
+        if (client) await this.readQuota(client, 'after');
+        if (!this.turn && !this.control && this.state === 'idle' && this.connection === client && this.sequence === revision) {
+          this.emit({ type: 'done', stopReason: turn.stopReason });
+        }
+      })().catch(cause => this.fail(cause));
+    }
   }
   private demoteSteers(): void {
     if (!this.steers.length) return;
     this.emit({ type: 'notice', message: 'Queued undelivered steers as follow-ups' });
-    for (const steer of this.steers.splice(0)) this.queueFollowUp(steer);
+    for (const steer of this.steers.splice(0)) { this.defer(steer, 'Queued as a follow-up'); this.queueFollowUp(steer); }
   }
-  private queueFollowUp(input: { value: string; sequence: number }): void {
+  private queueFollowUp(input: Input): void {
     this.followUps.push(input);
     this.followUps.sort((a, b) => a.sequence - b.sequence);
   }
   private pump(): void {
     if (this.state !== 'idle' || this.control || this.turn) return;
-    const next = (this.followUps.shift() ?? this.steers.shift())?.value;
-    if (next !== undefined) this.begin(next);
+    const next = this.followUps.shift() ?? this.steers.shift();
+    if (next) this.begin(next.value, false, next);
   }
   private pumpSteers(): void {
     if (this.state !== 'running' || this.answers.size || this.control || !this.turn?.pending) return;
@@ -441,6 +488,15 @@ export class Run {
     this.setState('reconnecting', safeMessage(cause));
     void this.recover(handle, !!interrupted);
   }
+  private async resume(client: BrokerClient, handle: Ownership, params: SessionParams): Promise<SessionHandle> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.call('session/resume', params, () => client.resume(this.options.runId, handle, params)); }
+      catch (error) {
+        if (!(error instanceof RpcError) || error.code !== -32007 || attempt >= 4 || this.control) throw error;
+        await sleep(250);
+      }
+    }
+  }
   private async recover(handle: SessionHandle, interrupted: boolean): Promise<void> {
     let last: unknown;
     for (let attempt = 0; attempt < 2 && !this.control && !ended(this.state); attempt++) {
@@ -448,11 +504,12 @@ export class Run {
       try {
         const client = await this.connect();
         const params = this.sessionParams();
-        const resumed = await this.call('session/resume', params, () => client.resume(this.options.runId, handle, params));
+        const resumed = await this.resume(client, handle, params);
         if (this.control || ended(this.state)) return;
-        this.record(resumed);
+        this.record(resumed, 'resume');
         await this.configure(client, resumed);
         if (this.control || ended(this.state)) return;
+        if (!interrupted) this.consecutiveLosses = 0;
         this.ready(client, interrupted);
         return;
       } catch (error) { last = error; }
@@ -462,8 +519,13 @@ export class Run {
   private fail(cause: unknown): void {
     this.generation++;
     const client = this.connection;
+    const handle = this._session;
     if (client) {
-      void this.readQuota(client, 'after').finally(() => client.disconnect());
+      this.terminating = (async () => {
+        try { if (handle) await client.close(handle); }
+        catch { /* The broker cleans the session when the client disconnects. */ }
+        finally { client.disconnect(); }
+      })();
     }
     this.connection = undefined;
     this.cancelDrain?.resolve();

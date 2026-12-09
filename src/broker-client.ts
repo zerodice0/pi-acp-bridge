@@ -34,14 +34,14 @@ export interface BrokerEvents {
   disconnect?: (cause: Error) => void;
   stopping?: () => void;
 }
-const entry = fileURLToPath(new URL('./broker-main.ts', import.meta.url));
+const entry = fileURLToPath(new URL('./launch.mjs', import.meta.url));
 export const brokerDirectory = () => join(homedir(), '.cache', 'pi-acp-bridge', `broker-v${PROTOCOL}`);
 
 function launch(options: BrokerOptions): Promise<void> {
   const payload = Buffer.from(JSON.stringify(options)).toString('base64url');
   // Keep a kernel lock over startup and teardown. It is released even after SIGKILL.
   // The detached child calls setsid on Unix; the flock exec does not introduce a second broker process.
-  const child = spawn('flock', ['--nonblock', '--no-fork', options.dir, process.execPath, entry, payload], {
+  const child = spawn('flock', ['--nonblock', '--no-fork', options.dir, process.execPath, entry, 'broker', payload], {
     cwd: options.dir, env: minimalEnv(process.env), detached: true, stdio: 'ignore',
   });
   child.unref();
@@ -163,7 +163,7 @@ export class BrokerClient {
   async close(handle: SessionHandle): Promise<void> { await this.session('close', handle, {}, ACP_CLOSE_MS + 1_000); }
   status(): Promise<BrokerStatus> { return this.call('status') as Promise<BrokerStatus>; }
   static statuses(root = dirname(brokerDirectory())): BrokerStatus[] { return brokerStatuses(root); }
-  quota(): Promise<QuotaSnapshot | null> { return this.call('quota') as Promise<QuotaSnapshot | null>; }
+  quota(timeoutMs?: number): Promise<QuotaSnapshot | null> { return this.call('quota', {}, timeoutMs) as Promise<QuotaSnapshot | null>; }
   async stopBroker(): Promise<void> { await this.call('stop'); }
   disconnect(): void { this.socket.destroy(); }
 }

@@ -5,6 +5,8 @@ import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { setImmediate as nextPoll, setTimeout as sleep } from 'node:timers/promises';
 import { AcpClient } from './acp.ts';
+import { advertisedModels } from './models.ts';
+import type { AgentModels } from './models.ts';
 import { atomicJson, groupMembers, minimalEnv, missing, privateDirectory, processInfo, readJson, sameProcess, signal, stopStaleGroup } from './processes.ts';
 import type { Identity } from './processes.ts';
 import { hashSecret, isVersionDirectory, OwnerStore, ownerRoot, ownsSecret } from './owners.ts';
@@ -32,6 +34,8 @@ export interface BrokerStatus {
   sessions: { sessionId: string; runId: string; prompts: number }[];
   running: number;
   quota?: QuotaSnapshot;
+  models?: AgentModels;
+  modelsAt?: string;
 }
 interface Host { socket: Socket; wire: JsonLines; ready: boolean }
 interface Session { host: Host; acp: AcpClient; runId: string; prompts: number; hash?: string; requests: AbortController; opening?: boolean; closing?: Promise<void> }
@@ -55,13 +59,14 @@ function statuses(root: string, claimingProtocol?: number): BrokerStatus[] {
     const dir = join(root, name);
     try {
       const state = readJson<BrokerStatus>(join(dir, 'broker.json'));
-      if (state && state.protocol === Number(version[1]) && Array.isArray(state.sessions) && sameProcess(state.broker)) {
-        const { protocol, broker, agy, agentVersion, executableVersion, sessions, running, quota } = state;
-        return [{ protocol, broker, agy, agentVersion, executableVersion, sessions, running, quota }];
+      if (state && state.protocol === Number(version[1]) && Array.isArray(state.sessions) &&
+        (sameProcess(state.broker) || (claimingProtocol !== undefined && sameProcess(state.agy)))) {
+        const { protocol, broker, agy, agentVersion, executableVersion, sessions, running, quota, models, modelsAt } = state;
+        return [{ protocol, broker, agy, agentVersion, executableVersion, sessions, running, quota, models, modelsAt }];
       }
     } catch { /* Ignore unreadable status for display, but not for an ownership claim. */ }
     if (claimingProtocol !== undefined && sameProcess(readJson<Identity>(join(dir, 'broker.lock')))) {
-      throw new RpcError(-32006, 'Cannot verify sessions on another live broker version');
+      throw new RpcError(-32007, 'Another broker version has not published its session state yet');
     }
     return [];
   }).sort((a, b) => a.protocol - b.protocol);
@@ -84,6 +89,8 @@ export class Broker {
   private retiring?: Promise<void>;
   private agentIdentity?: Identity;
   private agentVersion?: string;
+  private models?: AgentModels;
+  private modelsAt?: string;
   private executableVersion?: string;
   private initialExecutableVersion?: string;
   private idle?: NodeJS.Timeout;
@@ -96,7 +103,7 @@ export class Broker {
 
   constructor(options: BrokerOptions) {
     this.options = options;
-    this.owners = new OwnerStore(options.dir);
+    this.owners = new OwnerStore(options.dir, code => this.log('Read shared ownership records', { code }));
     const identity = processInfo(process.pid);
     if (!identity || identity.group !== identity.pid) throw new Error('The broker requires its own Linux process group');
     this.identity = identity;
@@ -125,7 +132,11 @@ export class Broker {
       unlink(this.path('broker.sock'));
       const old = readJson<BrokerStatus>(this.path('broker.json'));
       await stopStaleGroup(old?.agy ?? old?.broker);
+      this.models = old?.models;
+      this.modelsAt = old?.modelsAt;
+      // Keep stale session reservations visible until the previous agent has stopped.
       await this.owners.initialize();
+      this.persist();
       await this.restoreListener();
       this.persist();
       return true;
@@ -324,6 +335,8 @@ export class Broker {
         save();
       });
       session.opening = false;
+      this.models = advertisedModels(details);
+      this.modelsAt = this.models ? new Date().toISOString() : undefined;
       if (!this.hosts.has(host) || this.acp !== acp || this.stopping) {
         await this.close(id, session, true);
         throw new Disconnected('Connection lost while opening session');
@@ -496,7 +509,7 @@ export class Broker {
     const sessions = [...this.sessions].map(([sessionId, session]) => ({ sessionId, runId: session.runId, prompts: session.prompts }));
     return { protocol: PROTOCOL, broker: this.identity, agy: this.agentIdentity, agentVersion: this.agentVersion,
       executableVersion: this.executableVersion, sessions, running: sessions.filter(session => session.prompts > 0).length,
-      quota: this.quota.snapshot };
+      quota: this.quota.snapshot, models: this.models, modelsAt: this.modelsAt };
   }
   private changed(): void {
     this.quota.setActive(!this.stopping && [...this.sessions.values()].some(session => session.prompts > 0));
@@ -548,7 +561,9 @@ export class Broker {
       await this.clearGroup().catch(error => this.log('Clean up broker process group', error));
       for (const host of this.hosts) host.socket.end();
       for (const host of this.hosts) host.socket.destroySoon();
-      for (const file of ['broker.json', 'broker.lock']) {
+      try { atomicJson(this.options.dir, 'broker.json', this.status()); }
+      catch (error) { this.log('Persist final broker state', error); }
+      for (const file of ['broker.lock']) {
         try { unlink(this.path(file)); } catch (error) { this.log(`Remove ${file}`, error); }
       }
     });

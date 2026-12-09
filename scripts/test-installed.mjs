@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { BrokerClient } from '../src/broker-client.ts';
+import { groupMembers, readJson, stopStaleGroup } from '../src/processes.ts';
+
+assert.ok(process.argv[2], 'Usage: npm run test:installed -- /path/to/pi');
+const pi = resolve(process.argv[2]);
+const root = fileURLToPath(new URL('..', import.meta.url));
+const tmp = mkdtempSync(join(tmpdir(), 'pabi-'));
+const agentDir = join(tmp, 'agent');
+const pkgDir = join(agentDir, 'npm', 'node_modules', 'pi-acp-bridge');
+const home = join(tmp, 'home');
+const cwd = join(tmp, 'repo');
+const brokerDir = join(home, '.cache', 'pi-acp-bridge', 'broker-v1');
+const exeDir = join(home, '.local', 'bin');
+const logDir = join(cwd, 'run');
+const events = join(cwd, 'events.jsonl');
+const helloPath = join(cwd, 'hello.json');
+const session = join(logDir, 'session.jsonl');
+const fixture = name => join(root, 'test', 'fixtures', name);
+const env = { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, FIXTURE_EVENTS: events, BRIDGE_HELLO_PATH: helloPath };
+const children = new Map();
+function start(bin, args) {
+  const child = spawn(bin, args, { cwd, env, stdio: 'pipe' });
+  const record = { child, stderr: '', error: undefined };
+  children.set(child, record);
+  child.on('error', error => { record.error = error; });
+  child.stdin.on('error', () => {});
+  child.stdout.resume();
+  child.stderr.on('data', data => { record.stderr += data; });
+  record.closed = new Promise(resolve => child.once('close', resolve));
+  return record;
+}
+async function until(fn, description, child) {
+  for (const end = performance.now() + 12_000; performance.now() < end;) {
+    const result = fn();
+    if (result) return result;
+    if (child && (child.error || child.child.exitCode !== null || child.child.signalCode !== null)) {
+      throw Error(`${description}: ${child.error ?? child.stderr}`);
+    }
+    await sleep(25);
+  }
+  throw Error(`Timed out waiting for ${description}: ${child?.stderr ?? ''}`);
+}
+const rows = file => existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+const exited = async record => {
+  await until(() => record.child.exitCode !== null || record.child.signalCode !== null, 'process exit');
+  assert.equal(await record.closed, 0, record.stderr);
+};
+try {
+  for (const dir of [pkgDir, exeDir, cwd]) mkdirSync(dir, { recursive: true });
+  for (const name of ['package.json', 'src']) cpSync(join(root, name), join(pkgDir, name), { recursive: true });
+  assert.ok(!existsSync(join(pkgDir, 'node_modules')));
+  symlinkSync(fixture('fake-agy.mjs'), join(exeDir, 'agy'));
+  const installed = spawnSync(pi, ['install', pkgDir], { cwd, env, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(installed.status, 0, installed.stderr || String(installed.error ?? ''));
+  assert.match(readFileSync(join(agentDir, 'settings.json'), 'utf8'), /pi-acp-bridge/);
+  const probe = join(tmp, 'probe.mjs');
+  writeFileSync(probe, `import { writeFileSync } from 'node:fs';
+  export default pi => pi.on('session_start', () => {
+    const hello = { version: 1 };
+    pi.events.emit('pi-acp-bridge:hello:v1', hello);
+    writeFileSync(process.env.BRIDGE_HELLO_PATH, JSON.stringify(hello.reply ?? {}));
+  });\n`);
+  const cli = start(pi, ['--offline', '--mode', 'rpc', '--no-session', '-e', probe]);
+  await until(() => existsSync(helloPath), 'installed extension hello', cli);
+  const { version, hostCommand, agents } = readJson(helloPath);
+  assert.equal(version, 1);
+  assert.equal(agents?.[0]?.available, true, cli.stderr);
+  assert.equal(hostCommand?.[1], join(pkgDir, 'src', 'launch.mjs'));
+  cli.child.stdin.end();
+  await exited(cli);
+
+  const host = start(hostCommand[0], [...hostCommand.slice(1), '-e', fixture('host-driver.mjs'), '--cwd', cwd, '--session', session]);
+  await until(() => rows(events).some(row => row.kind === 'host'), 'installed host startup', host);
+  host.child.stdin.write(JSON.stringify({ event: 'run:start', data: { version: 1, runId: 'installed-fixture', agent: 'agy', cwd, logDir,
+    prompt: 'gateway:example:direct', policy: { exposeTools: ['example'] } } }) + '\n');
+  await exited(host);
+  assert.equal(rows(events).find(row => row.kind === 'update' && row.event.type === 'end')?.event.stopReason, 'end_turn');
+  assert.ok(rows(events).some(row => row.kind === 'shutdown'));
+  const journal = join(brokerDir, 'fake.jsonl');
+  assert.ok(rows(journal).some(row => row.method === 'session/close'));
+  assert.deepEqual(rows(journal).find(row => row.event === 'relay-list')?.names, ['example']);
+  assert.ok(rows(journal).find(row => row.event === 'relay-result')?.result?.result);
+  await until(() => rows(journal).some(row => row.event === 'relay-exit'), 'installed relay exit');
+  assert.equal(existsSync(readJson(join(logDir, 'gateway.json')).path), false);
+  assert.ok(existsSync(session));
+  console.log('Installed pi package: hello, host, broker, MCP relay, fake ACP run and session close succeeded');
+} finally {
+  try {
+    for (const { child, closed } of children.values()) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await closed;
+    }
+    const state = readJson(join(brokerDir, 'broker.json'));
+    if (state?.broker) {
+      try {
+        const client = await BrokerClient.connect({ dir: brokerDir, start: false, timeoutMs: 250 });
+        try { await Promise.race([client.stopBroker(), sleep(3_000, undefined, { ref: false })]); }
+        finally { client.disconnect(); }
+      } catch { /* Already stopped. */ }
+      await stopStaleGroup(state.broker);
+      assert.equal(groupMembers(state.broker.group).length, 0);
+    }
+  } finally { rmSync(tmp, { force: true, recursive: true }); }
+}
