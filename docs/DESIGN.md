@@ -1,6 +1,6 @@
 # pi-acp-bridge 설계
 
-상태: **승인됨(2026-12-09).** 실행 구조(4.1절 C': 구성원마다 도구 호스트, `agy acp`는 자동 실행되는 공유 브로커에서 공유)와 8절의 Q1~Q8 결정, 사전 실측(P0) 결과를 반영한 이 문서를 사용자가 승인했습니다. 구현은 7절의 단계 계획을 따릅니다.
+상태: **승인됨(2026-12-09).** 실행 구조(4.1절 C': 구성원마다 도구 호스트, `agy acp`는 자동 실행되는 공유 브로커에서 공유)와 8절의 Q1~Q8 결정, 사전 실측(P0) 결과를 반영한 이 문서를 사용자가 승인했습니다. 구현은 7절의 단계 계획을 따릅니다. 승인 뒤 pi-team 계약 검토를 반영해 5절의 공개 계약을 구체화했고(호스트 실행 인자, `end` 횟수, resume 입력, usage 형식, 도구·지시 업데이트), 새로 생긴 Q9~Q11은 결정을 기다립니다.
 
 이 문서에서 「실측」은 pi 1.8.0과 Antigravity CLI(`agy`) 1.5.27을 Linux 호스트에서 직접 실행해 확인한 사실이고, 「미확인」은 아직 실행해 보지 않은 사실입니다. 경로는 `~`, `<cwd>`, `<run>` 같은 자리표시자로 적습니다.
 
@@ -181,7 +181,7 @@
 | | stdio 중계 + 유닉스 소켓 | loopback HTTP |
 |---|---|---|
 | agy 지원 | stdio는 실측으로 확인 | `mcpCapabilities.http`만 선언, 실호출 미확인 |
-| 접속 제한 | 소켓을 run별 `0700` 폴더에 둠. 같은 사용자만 접속 가능 | 같은 호스트의 모든 프로세스가 포트에 접속할 수 있어 토큰이 필수 |
+| 접속 제한 | 소켓을 run별 `0700` 폴더(`~/.cache/pi-acp-bridge/s/<난수>/`)에 둠. 같은 사용자만 접속 가능 | 같은 호스트의 모든 프로세스가 포트에 접속할 수 있어 토큰이 필수 |
 | 추가 프로세스 | `agy`가 세션마다 띄우는 작은 중계 프로세스 1개 | 없음 |
 | `agy` 공유 | 가능 | 문서상 `--process-per-session`이 필요해 공유와 맞지 않음 |
 | Windows | 이름 있는 파이프로 바꿔야 함(지금 범위 밖) | 그대로 동작 |
@@ -196,6 +196,7 @@
 - `agy`는 `session/close` 뒤에도 MCP 서버를 끝내지 않으므로(3.4절), 중계는 게이트웨이 소켓 연결이 끊기면 스스로 끝납니다. 호스트는 run이 끝나거나 같은 세션을 `resume`해 새 중계가 붙으면 이전 중계와의 연결을 닫습니다. `socat`도 한쪽이 닫히면 끝나므로 같은 규칙이 적용됩니다.
 - Node 중계는 stdin/stdout의 MCP JSON-RPC를 소켓으로 그대로 옮기고, 첫 메시지로 토큰을 보냅니다. Node 중계 방식인 run에서 호스트는 토큰이 맞지 않으면 연결을 끊습니다.
 - 토큰은 `session/new` 요청에 들어 있어 브로커를 지나갑니다. 브로커는 로그에 `mcpServers`의 환경 변수 값을 남기지 않습니다(6절).
+- 게이트웨이 소켓은 run 폴더가 아니라 짧은 경로 `~/.cache/pi-acp-bridge/s/<난수>/gw.sock`(폴더 `0700`)에 만들고, run 폴더(`logDir`)에는 경로만 기록합니다. pi-team run 폴더는 경로가 길어 유닉스 소켓 경로 한도(Linux 108바이트, macOS 104바이트)를 넘을 수 있기 때문입니다. 그래도 한도를 넘으면 `run.start`를 `reply.error`로 거절합니다. 호스트가 끝나면 폴더를 지웁니다.
 - 토큰은 호스트 프로세스마다 새로 만들고 파일에 쓰지 않습니다. 소켓 권한이 1차 방어이고, 토큰은 소켓 경로가 재사용되거나 권한 설정이 잘못된 경우를 막는 2차 방어입니다.
 - 토큰은 `agy`의 세션 기록에 `mcpServers`의 일부로 남을 수 있습니다. 호스트가 끝나면 그 토큰은 쓸모가 없으므로 위험은 작지만, 재개 때 `mcpServers` 값이 달라도 되는지(3.1절 미확인)는 사전 실측에서 확인합니다.
 
@@ -285,7 +286,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 
 **뷰어와 통계용 세션 파일**
 
-뷰어는 구성원 세션 JSONL을 읽으므로, 브리지는 `agy`의 대화를 pi 세션 형식(user 메시지, assistant 메시지의 text·toolCall, toolResult, usage)으로 호스트의 SessionManager에 기록합니다. 그러면 pi-team 뷰어, 비용 집계, 회고 도구가 큰 변경 없이 `agy` 구성원을 읽습니다. assistant 메시지의 `provider`·`model`은 `acp:agy`와 `agy`가 알려 준 모델 이름으로 적어, pi 모델의 기록과 구분합니다. pi-team은 팀의 `sessions/` 폴더 안에 있는 세션 파일만 인정하므로, 파일 경로는 pi-team이 그 폴더 안에서 정해 `run.start`의 `sessionFile`로 넘깁니다. 브리지는 경로를 스스로 정하지 않습니다.
+뷰어는 구성원 세션 JSONL을 읽으므로, 브리지는 `agy`의 대화를 pi 세션 형식(user 메시지, assistant 메시지의 text·toolCall, toolResult, usage)으로 호스트의 SessionManager에 기록합니다. 그러면 pi-team 뷰어, 비용 집계, 회고 도구가 큰 변경 없이 `agy` 구성원을 읽습니다. assistant 메시지의 `provider`·`model`은 `acp-agy`와 `agy`가 알려 준 모델 이름으로 적어, pi 모델의 기록과 구분합니다. pi-team은 팀의 `sessions/` 폴더 안에 있는 세션 파일만 인정하므로, 파일 경로는 pi-team이 그 폴더 안에서 정해 `run.start`의 `sessionFile`로 넘깁니다. 브리지는 경로를 스스로 정하지 않습니다.
 
 ### 4.7 공개 도구 표시 규약과 다른 확장의 변경
 
@@ -408,7 +409,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 **호스트 간 격리의 범위**
 
 - 경계는 OS 사용자입니다. 같은 사용자로 도는 프로세스는 소켓에 붙을 수 있고, `execute` 승인을 받은 `agy` 자신도 마찬가지입니다. 이 설계는 같은 사용자 안의 악의적인 프로세스를 막지 않습니다. 같은 사용자의 프로세스는 이미 그 사용자의 파일과 `agy` 로그인에 접근할 수 있기 때문입니다.
-- 브로커가 막는 것은 실수와 혼선입니다. `session/new`가 성공하면 브로커는 세션 소유 비밀값을 만들어 호스트에 돌려주고, 호스트는 이 값을 run 폴더(`0700`)에 기록합니다. 브로커는 그 세션에 대한 요청과 `resume`·`load`를 이 비밀값이 맞을 때만 처리하고, 그 세션의 알림과 승인 요청은 소유한 호스트에만 보냅니다. 비밀값은 `broker.json`에 해시로 남겨, 브로커가 다시 시작해도 소유 관계를 잃지 않습니다.
+- 브로커가 막는 것은 실수와 혼선입니다. `session/new`가 성공하면 브로커는 세션 소유 비밀값을 만들어 호스트에 돌려주고, 호스트는 이 값을 `logDir`의 `acp-session.json`(`0600`)에 기록합니다. pi-team의 `member_resume`는 새 run 폴더를 만들므로, 이어서 맡길 때는 `run.start.resume.previousLogDir`로 이전 폴더를 받아 이 파일을 읽고 새 `logDir`로 옮깁니다(5.3절). 브로커는 그 세션에 대한 요청과 `resume`·`load`를 이 비밀값이 맞을 때만 처리하고, 그 세션의 알림과 승인 요청은 소유한 호스트에만 보냅니다. 비밀값은 버전 폴더 밖의 `~/.cache/pi-acp-bridge/owners.json`에 해시(`{ hash, runId, createdAt, lastUsedAt }`)로 남겨, 브로커가 다시 시작하거나 프로토콜 버전이 바뀌어도 소유 관계를 잃지 않습니다. 살아 있는 다른 버전 브로커가 열어 둔 세션은 `resume`·`load`를 거절해 이중 실행을 막고, 드레인 중인 브로커도 자기 세션의 `resume`·`load`는 계속 받습니다. 오래된 항목을 지우는 기간은 Q11에서 정합니다.
 - 승인 요청에 소유 호스트가 정해진 시간 안에 답하지 않으면 브로커가 거부로 답합니다.
 
 **브로커와 호스트 사이의 프로토콜**
@@ -438,8 +439,23 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 } }
 ```
 
-- `available`은 `agy` 실행 파일이 있는지와 `agy --version`이 성공하는지로만 판단합니다. 로그인 여부는 run 시작 때 드러납니다.
+- `available`은 지원하는 OS인지, `agy` 실행 파일이 있는지, `agy --version`이 성공하는지로만 판단합니다. 로그인 여부는 run 시작 때 드러납니다.
 - 보내는 시점: 확장을 불러오는 순서는 정해져 있지 않으므로, 확장 로드 중에는 보내지 않습니다. pi-team은 `session_start` 처리가 끝난 뒤 처음 역할 목록을 만들거나 `agy` 역할을 실행할 때 보내고, 결과를 세션 동안 기억합니다. `/reload` 뒤에는 다시 보냅니다.
+
+**호스트 실행 인자**
+
+호출자는 `hostCommand` 뒤에 pi CLI와 같은 꼴의 인자를 붙여 실행합니다.
+
+```
+<hostCommand...> -e <확장 경로>... --session <세션 파일> --cwd <작업 폴더>
+```
+
+- `-e`: 호스트가 불러올 확장. 호출자는 자기 구성원 확장과 pi-acp-bridge 확장을 함께 넘깁니다. 호스트는 이 목록 밖의 확장을 불러오지 않습니다.
+- `--session`: pi 형식 대화 기록을 쓸 세션 파일. 이 값이 기준이며, 호스트의 SessionManager가 이 파일을 엽니다(재개 때도 같은 파일). 브리지는 경로를 스스로 정하지 않습니다.
+- `--cwd`: 구성원의 작업 폴더. 호스트 프로세스의 cwd와 `session/new`의 `cwd`가 됩니다.
+- 환경 변수는 호출자가 넘긴 그대로 씁니다(pi-team이면 `PI_TEAM_ID`, `PI_TEAM_RUN_DIR`, `PI_TEAM_RUN_ID`, `PI_SUBAGENT_CHILD=1` 등). 이 값은 호스트와 그 안의 pi 도구에만 쓰이고, 공유 브로커와 `agy`에는 넘어가지 않습니다(4.10절).
+- 호스트는 호출자가 띄운 pid 그대로 끝까지 남습니다. 스스로 `setsid`하거나 fork 뒤 끝나는 래퍼를 두지 않습니다. 호출자의 강제 종료와 `lost` 판정이 pid, 프로세스 시작 시각, 프로세스 그룹 신호에 기대기 때문입니다. 공유 브로커만 따로 분리되어 뜹니다.
+- 호스트 세션의 모델은 `provider: "acp-agy"`인 로컬 모델로 등록하므로, 세션 파일의 모델 기록(`model_change` 등)에도 `acp-agy`가 남습니다. 콜론을 넣지 않는 것은 `provider/model:level` 꼴의 파싱과 충돌하지 않게 하려는 것입니다. 세션 파일 예시 JSONL은 P2 구현 시험에서 고정해 제공합니다.
 
 ### 5.3 `pi-acp-bridge:run:start:v1` (호스트 안)
 
@@ -448,7 +464,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
   version: 1,
   runId: string,                 // 호출자가 정한 ID
   agent: "agy",
-  cwd: string,
+  cwd: string,                   // 호스트 --cwd와 같아야 합니다
   prompt: string,                // brief
   systemPromptAppend?: string,
   model?: string,                // 예: agy 모델 ID
@@ -459,37 +475,59 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
     allowOtherMcp?: { server: string; tools?: string[] }[], // 브리지 밖 MCP 서버 허용
     agentToolKinds?: { allow?: string[]; deny?: string[] }, // 4.4절 표를 바꿀 때
   },
-  logDir: string,                // acp-events.jsonl을 쓸 폴더
-  sessionFile?: string,          // pi 형식 대화 기록을 쓸 파일
-  resume?: { agentSessionId: string },
-  reply?: { accepted: true } | { error: string },
+  logDir: string,                // acp-events.jsonl, acp-session.json을 쓸 폴더
+  resume?: { agentSessionId: string; previousLogDir: string },
+  reply?: { accepted: true; mcpServer: string } | { error: string },
 }
 ```
+
+- `run.start`는 호스트마다 한 번만 받습니다. 대화 기록은 호스트의 `--session` 파일에 씁니다.
+- `reply.mcpServer`는 이 run의 게이트웨이 MCP 서버 이름(`pi_bridge_<난수>`)입니다. 첫 `await` 전에 정해 돌려주므로, 호출자는 시스템 프롬프트에서 도구를 「MCP 서버 `<이름>`의 `team_send`」처럼 안내할 수 있습니다. `agy`가 모델에게 MCP 도구 이름을 어떤 꼴로 보여 주는지는 P3에서 확인합니다.
+- `resume.previousLogDir`: 이전 run의 `logDir`. 브리지는 그 폴더의 `acp-session.json`(세션 ID와 소유 비밀값)을 읽어 새 `logDir`로 옮긴 뒤 `session/resume`, 실패하면 `session/load`, 둘 다 실패하면 새 세션을 엽니다. 어느 것이 됐는지는 `session` 업데이트의 `opened`로 알립니다.
+- `systemPromptAppend`: `agy`는 작업 폴더에서 저장소 루트까지의 `AGENTS.md`·`GEMINI.md`·`.agents/`와 `~/.gemini/AGENTS.md`를 스스로 읽습니다(공식 문서). 그러므로 호출자는 저장소 `AGENTS.md`를 다시 넣지 말고, pi에만 있는 규칙(pi 전역 규칙, 역할 프롬프트, 스킬 목록)만 넣습니다. 길이 제한은 확인되지 않았으며, 브리지는 자르지 않습니다.
+- 비동기로 실패해도(브로커 기동 실패, `agy` 없음·로그인 안 됨, 재연결 두 번 실패 등) 브리지는 반드시 `end`(`stopReason: "error"`)를 한 번 보냅니다.
 
 ### 5.4 `pi-acp-bridge:run:control:v1` (호스트 안)
 
 ```ts
-{ version: 1, runId: string, action: "steer" | "followUp" | "interrupt" | "stop", text?: string,
-  reply?: { queued: boolean } | { error: string } }
+{ version: 1, runId: string, controlId: string,
+  action: "steer" | "followUp" | "interrupt" | "stop", text?: string,
+  reply?: { queued: boolean } | { error: "ended" | string } }
 ```
+
+- `controlId`는 호출자가 정하며, `control` 업데이트(5.5절)에서 같은 값으로 결과를 알립니다.
+- `end`를 보낸 뒤의 `run.control`은 `{ error: "ended" }`로 거절합니다.
+- interrupt·stop과 MCP `notifications/cancelled`는 게이트웨이에서 실행 중인 pi 도구(`runToolCall`)에도 abort 신호를 보냅니다. 호스트가 끝날 때도 같습니다.
 
 ### 5.5 `pi-acp-bridge:run:update:v1` (브리지가 보냄)
 
 ```ts
+type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; total: number };
+// ACP usage의 inputTokens·outputTokens·cachedReadTokens·cachedWriteTokens·thoughtTokens·totalTokens를 옮깁니다. 없는 값은 0.
+
 { version: 1, runId: string, at: number } & (
-  | { type: "state"; state: "starting" | "running" | "awaiting_answer" | "idle" | "ended" }
-  | { type: "session"; agentSessionId: string; agentVersion: string }  // session/new·resume·load 직후
+  | { type: "state"; state: "starting" | "running" | "awaiting_answer" | "reconnecting" | "idle" | "ended" }
+  | { type: "session"; agentSessionId: string; agentVersion: string; mcpServer: string;
+      opened: "new" | "resume" | "load" | "new_after_resume_failed" }
   | { type: "message"; text: string; final: boolean }          // agent_message_chunk 묶음
   | { type: "thought"; text: string }
-  | { type: "tool"; callId: string; title: string; kind?: string; status: string; output?: string }
+  | { type: "tool"; callId: string; source: "gateway" | "agent"; piTool?: string; title: string; kind?: string;
+      status: "pending" | "in_progress" | "completed" | "failed"; locations?: string[]; output?: string }
   | { type: "permission"; callId: string; decision: "allow" | "reject"; reason: string }
   | { type: "question"; text: string; answered: false }
-  | { type: "usage"; turn: Usage; total: Usage }
+  | { type: "control"; controlId: string; action: string; outcome: "sent" | "deferred" | "dropped"; reason?: string }
+  | { type: "usage"; response: Usage; total: Usage; responses: number }
   | { type: "quota"; remainingFraction?: number; resetAt?: string; when: "before" | "after" }
   | { type: "end"; stopReason: "end_turn" | "cancelled" | "max_tokens" | "max_turn_requests" | "refusal" | "error";
-      agentSessionId?: string; result: string; error?: string }
+      cancelledBy?: "interrupt" | "stop"; agentSessionId?: string; result: string; error?: string }
 )
 ```
+
+- **`end`는 run당 한 번**입니다. 보낸 prompt가 모두 응답하고 follow-up 대기열이 빈 뒤에 보냅니다. `idle`은 턴과 턴 사이의 순간 상태이고, `ended`는 `end` 뒤의 최종 상태입니다. 호출자는 `end`를 받으면 결과를 기록하고 `ctx.shutdown()`으로 호스트를 끝냅니다. 브리지는 `session_shutdown`에서 세션 닫기, 게이트웨이 소켓·중계 정리를 합니다.
+- **`tool`**: 게이트웨이로 실행한 pi 도구는 `source: "gateway"`와 원래 이름 `piTool`을 담아 시작과 끝에 모두 보냅니다(`runToolCall` 경로에는 pi의 `tool_execution_*` 이벤트가 없기 때문입니다). `agy` 자체 도구는 `source: "agent"`이고, ACP `toolCall.locations`가 있으면 `locations`로 옮깁니다.
+- **`control`**: steer가 보내졌는지(`sent`), 승인 대기 등으로 미뤄지거나 follow-up으로 바뀌었는지(`deferred`, `reason`에 이유), interrupt·stop 때 대기열에서 버려졌는지(`dropped`)를 알립니다. 호출자는 버려진 지시(팀 우편 등)를 다시 넘길지 판단할 수 있습니다.
+- **`usage`**: prompt 응답마다 보냅니다. `responses`는 지금까지 받은 prompt 응답 수입니다. 세션 파일의 assistant 메시지 usage도 pi 형식(`usage.input` 등, `cost.total: 0`)으로 적습니다.
+- **`end.stopReason` 해석**은 호출자 몫입니다. `cancelled`이면 `cancelledBy`로 interrupt와 stop을 구분합니다. 제한 시간 같은 호출자 쪽 사유는 호출자가 이미 압니다.
 
 ## 6. 보안과 공개 저장소 규칙
 
@@ -533,6 +571,9 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 - **Q6. pi 세션 형식 기록:** 결정됨(2026-12-09). 기록합니다(4.6절).
 - **Q7. 공유 브로커 운영:** 결정됨(2026-12-09). 유휴 10분 뒤 종료하고, `/acp-bridge status`·`/acp-bridge stop` 명령을 둡니다(4.10절).
 - **Q8. 읽기 전용 정책:** 결정됨(2026-12-09). 첫 버전의 `agy` 역할은 쓰기 가능 역할 하나로만 두고, 읽기 전용 정책은 지원하지 않습니다(4.4절). 편집을 막는 `agy` 설정을 별도 프로세스에 주는 방식은 P0 추가 실측(프롬프트 2회)에서 작업 폴더 안 편집을 막지 못해 제외했습니다.
+- **Q9. 작업 폴더 밖 쓰기 제한(pi-team 요청):** `policy.writeRoots?: string[]`를 두어, 승인 요청이 온 `edit`·`move`·`delete`의 대상이 이 경로들 밖이면 거부할지 정해 주세요. 작업 폴더 안 편집은 여전히 막을 수 없고(4.4절), 터미널은 대상 경로를 알 수 없어 적용되지 않습니다.
+- **Q10. 지원 OS:** P1 구현은 Linux의 `/proc`와 `flock`에 기대어 macOS에서는 브로커가 뜨지 않습니다. 첫 버전을 Linux 전용으로 둘지(macOS에서는 `hello`의 `available: false`와 이유), macOS도 지원할지 정해 주세요.
+- **Q11. 세션 소유 기록 보존 기간:** `owners.json`의 오래된 항목을 지울 기간을 정해 주세요. 지워진 run을 이어서 맡기면 새 세션에서 이전 결과를 붙여 다시 시작합니다(4.5절 10번).
 
 ## 부록 A. 헤드리스 호스트 비용 측정
 
