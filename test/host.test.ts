@@ -254,13 +254,66 @@ test('the checked-in session example is readable by pi', () => {
   assert.deepEqual(graph.flatMap(entry => entry.type === 'message' ? [entry.message.role] : []), ['user', 'assistant', 'toolResult', 'assistant']);
 });
 
-test('host launcher rejects a pi release outside the supported series before importing it', t => {
+test('hello withholds the host command for missing, unsupported or standalone pi installations', async t => {
+  const env = setup(t);
+  const incompatible = join(env.dir, 'unsupported');
+  mkdirSync(incompatible);
+  writeFileSync(join(incompatible, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.9.0' }));
+  const host = launch(t, env);
+  await host.ready();
+  host.send({ helloProbe: { directory: join(env.dir, 'removed') } });
+  host.send({ helloProbe: { directory: env.dir } });
+  host.send({ helloProbe: { directory: incompatible } });
+  host.send({ helloProbe: { bun: true } });
+  host.send({ helloProbe: { nodeExecutable: env.dir } });
+  host.event('hello');
+  host.send({ shutdown: true });
+  await host.done();
+  const replies = host.all().filter(row => row.kind === 'reply').map(row => row.reply);
+  const reasons = [/installation .* unavailable.*restart pi/, /installation .* unavailable.*restart pi/,
+    /Unsupported pi version 1\.9\.0: expected 1\.8\.x/, /Unsupported pi distribution.*standalone executable/,
+    /Node\.js executable .* unavailable.*restart pi/];
+  assert.equal(replies.length, reasons.length + 1);
+  for (const [index, reason] of reasons.entries()) {
+    assert.equal(replies[index].agents[0].available, false);
+    assert.match(replies[index].agents[0].reason, reason);
+    assert.deepEqual(replies[index].hostCommand, []);
+  }
+  assert.equal(replies.at(-1).agents[0].available, true);
+  assert.deepEqual(replies.at(-1).hostCommand, hostCommand);
+});
+
+test('host launcher reports pi preflight errors before caller extensions can emit run events', t => {
   const env = temporary(t);
   writeFileSync(join(env.dir, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.9.0' }));
-  const helloCommand = hostCommand.slice(1, -1);
-  const result = spawnSync(process.execPath, [...helloCommand, env.dir], { encoding: 'utf8', timeout: 3_000 });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Unsupported pi version 1\.9\.0: expected 1\.8\.x/);
+  const extension = join(env.dir, 'sentinel.mjs');
+  writeFileSync(extension, "throw Error('Caller extension ran');\n");
+  const launchArgs = hostCommand.slice(1, -1);
+  for (const [dir, reason] of [[env.dir, /Unsupported pi version 1\.9\.0: expected 1\.8\.x/],
+    [join(env.dir, 'removed'), /installation .* unavailable.*restart pi/]] as const) {
+    const result = spawnSync(process.execPath, [...launchArgs, dir, '-e', extension, '--cwd', env.dir,
+      '--session', join(env.dir, 'session.jsonl')], { encoding: 'utf8', timeout: 3_000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^ACP bridge host startup failed: /);
+    assert.match(result.stderr, reason);
+    assert.doesNotMatch(result.stderr, /Caller extension ran|ExperimentalWarning/);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('launcher suppresses only the type stripping warning for host, broker and relay', () => {
+  const warning = `data:text/javascript,${encodeURIComponent(`
+    process.emitWarning('fixture unrelated warning', 'ExperimentalWarning');
+    await new Promise(resolve => setImmediate(resolve));
+  `)}`;
+  const [node, script, ...hostArgs] = hostCommand;
+  for (const args of [hostArgs, ['broker'], ['relay']]) {
+    const result = spawnSync(node, ['--import', warning, script, ...args], { encoding: 'utf8', timeout: 3_000,
+      env: { PATH: process.env.PATH } });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /ExperimentalWarning: fixture unrelated warning/);
+    assert.doesNotMatch(result.stderr, /stripTypeScriptTypes is an experimental feature/);
+  }
 });
 
 test('an extension handler exception is logged without ending the ACP turn', async t => {

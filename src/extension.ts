@@ -13,6 +13,7 @@ import { EventLog } from './event-log.ts';
 import { Gateway, selectTools } from './gateway.ts';
 import { configOption, EFFORTS, normalizeModel } from './models.ts';
 import type { Effort } from './models.ts';
+import { piHostInstallation } from './pi-installation.ts';
 import { atomicJson, privateDirectory, readJson } from './processes.ts';
 import { list, object, PROTOCOL, text } from './protocol.ts';
 import type { Data } from './protocol.ts';
@@ -157,15 +158,20 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     const data = object(value);
     if (data.version !== PROTOCOL) { data.reply = versionError; return; }
     const agent: Data = { id: 'agy', available: false };
+    let hostCommand: string[] = [];
     if (process.platform !== 'linux') agent.reason = osReason;
     else {
-      const check = spawnSync(agentPath(), ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
-        env: { PATH: process.env.PATH, HOME: homedir() } });
-      agent.available = check.status === 0;
-      if (agent.available) {
-        const found = check.stdout?.match(/\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
-        if (found) agent.agentVersion = found[1];
-      } else agent.reason = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'agy executable not found' : 'agy --version failed';
+      try { hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)]; }
+      catch (error) { agent.reason = errors(error); }
+      if (hostCommand.length) {
+        const check = spawnSync(agentPath(), ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
+          env: { PATH: process.env.PATH, HOME: homedir() } });
+        agent.available = check.status === 0;
+        if (agent.available) {
+          const found = check.stdout?.match(/\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
+          if (found) agent.agentVersion = found[1];
+        } else agent.reason = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'agy executable not found' : 'agy --version failed';
+      }
       try {
         const cached = readJson<BrokerStatus>(join(brokerDirectory(), 'broker.json'));
         if (cached?.protocol === PROTOCOL && Array.isArray(cached.models)) {
@@ -174,7 +180,7 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
         }
       } catch { /* Availability is independent of the optional cached model catalog. */ }
     }
-    data.reply = { version: PROTOCOL, bridgeVersion, agents: [agent], hostCommand: [process.execPath, hostPath, 'host', getPackageDir()] };
+    data.reply = { version: PROTOCOL, bridgeVersion, agents: [agent], hostCommand };
   });
 
   pi.events.on(START, value => {

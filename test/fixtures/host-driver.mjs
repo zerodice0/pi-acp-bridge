@@ -47,6 +47,21 @@ export default function fixture(pi) {
         pi.sendMessage(message, { triggerTurn: true });
         pi.sendMessage(message, { deliverAs: 'nextTurn' });
       }
+      else if (request.helloProbe) {
+        const { directory, bun, nodeExecutable } = request.helloProbe;
+        const original = process.env.PI_PACKAGE_DIR;
+        const originalExecutable = process.execPath;
+        if (directory) process.env.PI_PACKAGE_DIR = directory;
+        if (bun) Object.defineProperty(process.versions, 'bun', { value: 'fixture', configurable: true });
+        if (nodeExecutable) process.execPath = nodeExecutable;
+        try { issue('hello', { version: 1 }); }
+        finally {
+          if (original === undefined) delete process.env.PI_PACKAGE_DIR;
+          else process.env.PI_PACKAGE_DIR = original;
+          if (bun) delete process.versions.bun;
+          if (nodeExecutable) process.execPath = originalExecutable;
+        }
+      }
       else if (request.command) pi.sendUserMessage(`/acp-bridge ${request.command}`, { expandPromptTemplates: true });
       else issue(request.event, request.data);
     });
