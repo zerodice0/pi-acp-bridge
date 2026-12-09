@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -8,6 +9,8 @@ const cwd = process.cwd();
 const journal = (event, data = {}) => appendFileSync(join(cwd, 'fake.jsonl'), JSON.stringify({ event, pid: process.pid, ...data }) + '\n');
 const command = process.argv[2];
 if (command === '--version') {
+  const versionJournal = join(homedir(), 'fake-agy-versions.jsonl');
+  if (existsSync(versionJournal)) appendFileSync(versionJournal, JSON.stringify({ event: 'version', pid: process.pid }) + '\n');
   console.log(existsSync(join(cwd, 'new-version')) ? '2.0.0' : '1.0.0');
   process.exit(0);
 }
@@ -15,7 +18,12 @@ if (command === 'usage') {
   if (process.argv[3] !== '--json') process.exit(1);
   journal('quota');
   if (existsSync(join(cwd, 'hang-quota'))) await new Promise(() => { setInterval(() => {}, 1000); });
-  console.log(JSON.stringify({ command: { data: { groups: [] } } }));
+  if (existsSync(join(cwd, 'fail-quota'))) {
+    console.error('fixture stderr detail');
+    process.exit(1);
+  }
+  const response = join(cwd, 'quota-response.json');
+  console.log(existsSync(response) ? readFileSync(response, 'utf8') : JSON.stringify({ command: { data: { groups: [] } } }));
   process.exit(0);
 }
 if (command !== 'acp') process.exit(1);

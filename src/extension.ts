@@ -5,9 +5,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getPackageDir } from '@earendil-works/pi-coding-agent';
 import type { AgentSession, ExtensionAPI, SessionManager } from '@earendil-works/pi-coding-agent';
+import { agentPath, executableFile, sameExecutable } from './agy-executable.ts';
+import type { ExecutableIdentity } from './agy-executable.ts';
 import { assertWritable } from './approval.ts';
 import type { ApprovalPolicy } from './approval.ts';
-import { BrokerClient, brokerDirectory } from './broker-client.ts';
+import { BrokerClient, brokerDirectory, hasRunningBroker } from './broker-client.ts';
 import type { BrokerStatus } from './broker.ts';
 import { EventLog } from './event-log.ts';
 import { Gateway, selectTools } from './gateway.ts';
@@ -17,20 +19,42 @@ import { piHostInstallation } from './pi-installation.ts';
 import { atomicJson, checkNativeSupport, privateDirectory, readJson, supportedOS, unsupportedOS } from './processes.ts';
 import { list, object, PROTOCOL, text } from './protocol.ts';
 import type { Data } from './protocol.ts';
+import { publicQuota } from './quota.ts';
 import { readOwnership, Run } from './run.ts';
 import type { Ownership, RunEvent } from './run.ts';
 import { publicUsage, toolOutput, Transcript } from './transcript.ts';
 
 export const HELLO = 'pi-acp-bridge:hello:v1';
+export const QUOTA_REFRESH = 'pi-acp-bridge:quota:refresh:v1';
 export const START = 'pi-acp-bridge:run:start:v1';
 export const CONTROL = 'pi-acp-bridge:run:control:v1';
 export const UPDATE = 'pi-acp-bridge:run:update:v1';
 const hostPath = fileURLToPath(new URL('./launch.mjs', import.meta.url));
 const { version: bridgeVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
-const agentPath = () => join(homedir(), '.local', 'bin', 'agy');
 const versionError = { error: 'version', supported: [PROTOCOL] };
 const errors = (error: unknown) => error instanceof Error ? error.message : 'ACP bridge operation failed';
 const statuses = () => BrokerClient.statuses();
+
+type Availability = { available: boolean; agentVersion?: string; reason?: string };
+let localVersion: { identity: ExecutableIdentity; result: Availability } | undefined;
+function agentAvailability(cached?: BrokerStatus): Availability {
+  const command = agentPath();
+  const { identity, missing } = executableFile(command);
+  if (missing) return { available: false, reason: 'agy executable not found' };
+  if (typeof cached?.executableVersion === 'string' && sameExecutable(identity, cached.executableIdentity)) {
+    return { available: true, agentVersion: cached.executableVersion };
+  }
+  if (localVersion && sameExecutable(identity, localVersion.identity)) return localVersion.result;
+  const check = spawnSync(command, ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
+    env: { PATH: process.env.PATH, HOME: homedir() } });
+  const result: Availability = { available: check.status === 0 };
+  if (result.available) {
+    const found = check.stdout?.match(/\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
+    if (found) result.agentVersion = found[1];
+  } else result.reason = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'agy executable not found' : 'agy --version failed';
+  localVersion = identity && sameExecutable(identity, executableFile(command).identity) ? { identity, result } : undefined;
+  return result;
+}
 
 export interface HostBinding { session: AgentSession; manager: SessionManager; cwd: string; fatalError?: string }
 function stringList(value: unknown, label: string): string[] {
@@ -165,24 +189,34 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
         hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)];
       }
       catch (error) { agent.reason = errors(error); }
-      if (hostCommand.length) {
-        const check = spawnSync(agentPath(), ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
-          env: { PATH: process.env.PATH, HOME: homedir() } });
-        agent.available = check.status === 0;
-        if (agent.available) {
-          const found = check.stdout?.match(/\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
-          if (found) agent.agentVersion = found[1];
-        } else agent.reason = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'agy executable not found' : 'agy --version failed';
-      }
+      let cached: BrokerStatus | undefined;
       try {
-        const cached = readJson<BrokerStatus>(join(brokerDirectory(), 'broker.json'));
-        if (cached?.protocol === PROTOCOL && Array.isArray(cached.models)) {
-          agent.models = cached.models;
-          agent.modelsAt = cached.modelsAt;
+        const state = readJson<BrokerStatus>(join(brokerDirectory(), 'broker.json'));
+        if (state?.protocol === PROTOCOL) {
+          cached = state;
+          if (Array.isArray(state.models)) {
+            agent.models = state.models;
+            agent.modelsAt = state.modelsAt;
+          }
+          const quota = publicQuota(state.quota, state.quotaError);
+          if (quota) agent.quota = quota;
         }
-      } catch { /* Availability is independent of the optional cached model catalog. */ }
+      } catch { /* Availability is independent of optional cached data. */ }
+      if (hostCommand.length) Object.assign(agent, agentAvailability(cached));
     }
     data.reply = { version: PROTOCOL, bridgeVersion, agents: [agent], hostCommand };
+  });
+
+  pi.events.on(QUOTA_REFRESH, value => {
+    const data = object(value);
+    if (data.version !== PROTOCOL) { data.reply = versionError; return; }
+    const dir = brokerDirectory();
+    if (!hasRunningBroker(dir)) {
+      data.reply = { version: PROTOCOL, accepted: false, reason: 'broker not running' };
+      return;
+    }
+    data.reply = { version: PROTOCOL, accepted: true };
+    void BrokerClient.requestQuotaRefresh(dir).catch(() => { /* The broker may shut down between the check and the request. */ });
   });
 
   pi.events.on(START, value => {

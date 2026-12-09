@@ -5,6 +5,8 @@ import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { setImmediate as nextPoll, setTimeout as sleep } from 'node:timers/promises';
 import { AcpClient } from './acp.ts';
+import { executableFile, sameExecutable } from './agy-executable.ts';
+import type { ExecutableIdentity } from './agy-executable.ts';
 import { advertisedModels } from './models.ts';
 import type { AgentModels } from './models.ts';
 import { atomicJson, checkSocketPath, groupMembers, minimalEnv, missing, privateDirectory, processInfo, readJson, sameProcess, signal, stopStaleGroup, tryFileLock } from './processes.ts';
@@ -13,7 +15,7 @@ import { hashSecret, isVersionDirectory, OwnerStore, ownerRoot, ownsSecret } fro
 import { PROTOCOL, Disconnected, JsonLines, RpcError, SESSION_METHODS, cancelled, object, optionsOf, rejectPermission, rpcId, text } from './protocol.ts';
 import type { Data, PermissionReply, RpcId, SessionMethod } from './protocol.ts';
 import { decodeQuota, Quota, queryCommand } from './quota.ts';
-import type { QuotaSnapshot } from './quota.ts';
+import type { QuotaFailure, QuotaSnapshot } from './quota.ts';
 
 export interface BrokerOptions {
   dir: string;
@@ -31,9 +33,11 @@ export interface BrokerStatus {
   agy?: Identity;
   agentVersion?: string;
   executableVersion?: string;
+  executableIdentity?: ExecutableIdentity;
   sessions: { sessionId: string; runId: string; prompts: number }[];
   running: number;
   quota?: QuotaSnapshot;
+  quotaError?: QuotaFailure;
   models?: AgentModels;
   modelsAt?: string;
 }
@@ -92,6 +96,7 @@ export class Broker {
   private models?: AgentModels;
   private modelsAt?: string;
   private executableVersion?: string;
+  private executableIdentity?: ExecutableIdentity;
   private initialExecutableVersion?: string;
   private idle?: NodeJS.Timeout;
   private bindRetry?: NodeJS.Timeout;
@@ -140,6 +145,12 @@ export class Broker {
       await stopStaleGroup(old?.broker ?? old?.agy);
       this.models = old?.models;
       this.modelsAt = old?.modelsAt;
+      this.quota.snapshot = old?.quota;
+      this.quota.failure = old?.quotaError;
+      if (old && sameExecutable(executableFile(this.options.command).identity, old.executableIdentity)) {
+        this.executableVersion = old.executableVersion;
+        this.executableIdentity = old.executableIdentity;
+      }
       // Keep stale session reservations visible until the previous agent has stopped.
       await this.owners.initialize();
       this.persist();
@@ -389,8 +400,12 @@ export class Broker {
   }
   private async readVersion(): Promise<void> {
     try {
-      const output = await queryCommand(this.options.command, ['--version'], this.options.dir, this.env, this.quota.signal);
+      const command = this.options.command;
+      const before = executableFile(command).identity;
+      const output = await queryCommand(command, ['--version'], this.options.dir, this.env, this.quota.signal);
+      if (before && !sameExecutable(before, executableFile(command).identity)) return;
       this.executableVersion = versionOf(output) ?? versionOf(output.match(/\b\d+\.\d+\.\d+[\w.+-]*/)?.[0]);
+      this.executableIdentity = this.executableVersion ? before : undefined;
       this.persist();
     } catch { /* Version discovery must not block sessions. */ }
   }
@@ -515,8 +530,9 @@ export class Broker {
   private status(): BrokerStatus {
     const sessions = [...this.sessions].map(([sessionId, session]) => ({ sessionId, runId: session.runId, prompts: session.prompts }));
     return { protocol: PROTOCOL, broker: this.identity, agy: this.agentIdentity, agentVersion: this.agentVersion,
-      executableVersion: this.executableVersion, sessions, running: sessions.filter(session => session.prompts > 0).length,
-      quota: this.quota.snapshot, models: this.models, modelsAt: this.modelsAt };
+      executableVersion: this.executableVersion, executableIdentity: this.executableIdentity,
+      sessions, running: sessions.filter(session => session.prompts > 0).length,
+      quota: this.quota.snapshot, quotaError: this.quota.failure, models: this.models, modelsAt: this.modelsAt };
   }
   private changed(): void {
     this.quota.setActive(!this.stopping && [...this.sessions.values()].some(session => session.prompts > 0));

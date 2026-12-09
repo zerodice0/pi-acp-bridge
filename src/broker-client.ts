@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createConnection } from 'node:net';
 import type { Socket } from 'node:net';
@@ -6,9 +7,11 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { ACP_CLOSE_MS } from './acp.ts';
+import { agentPath } from './agy-executable.ts';
 import { brokerStatuses } from './broker.ts';
 import type { BrokerOptions, BrokerStatus } from './broker.ts';
-import { checkNativeSupport, checkSocketPath, minimalEnv, privateDirectory } from './processes.ts';
+import { checkNativeSupport, checkSocketPath, minimalEnv, privateDirectory, readJson, sameProcess } from './processes.ts';
+import type { Identity } from './processes.ts';
 import { Disconnected, JsonLines, object, PROTOCOL, Requests, rpcId, text } from './protocol.ts';
 import type { Data, PermissionReply, PromptResult, SessionHandle, SessionParams } from './protocol.ts';
 import type { QuotaSnapshot } from './quota.ts';
@@ -36,6 +39,13 @@ export interface BrokerEvents {
 }
 const entry = fileURLToPath(new URL('./launch.mjs', import.meta.url));
 export const brokerDirectory = () => join(homedir(), '.cache', 'pi-acp-bridge', `broker-v${PROTOCOL}`);
+
+// Used for a synchronous, best-effort decision before making a socket request.
+export function hasRunningBroker(dir: string): boolean {
+  try {
+    return lstatSync(join(dir, 'broker.sock')).isSocket() && sameProcess(readJson<Identity>(join(dir, 'broker.lock')));
+  } catch { return false; }
+}
 
 function launch(options: BrokerOptions): Promise<void> {
   const payload = Buffer.from(JSON.stringify(options)).toString('base64url');
@@ -89,7 +99,7 @@ export class BrokerClient {
     finally { clearTimeout(timer); }
   }
   static async connect(options: ConnectOptions = {}, events: BrokerEvents = {}): Promise<BrokerClient> {
-    const { dir: location = brokerDirectory(), command = join(homedir(), '.local', 'bin', 'agy'), args = ['acp', '--stdio'],
+    const { dir: location = brokerDirectory(), command = agentPath(), args = ['acp', '--stdio'],
       timeoutMs = 10_000, start = true, ...settings } = options;
     const dir = resolve(location);
     const socket = join(dir, 'broker.sock');
@@ -164,6 +174,17 @@ export class BrokerClient {
   status(): Promise<BrokerStatus> { return this.call('status') as Promise<BrokerStatus>; }
   static statuses(root = dirname(brokerDirectory())): BrokerStatus[] { return brokerStatuses(root); }
   quota(timeoutMs?: number): Promise<QuotaSnapshot | null> { return this.call('quota', {}, timeoutMs) as Promise<QuotaSnapshot | null>; }
+  static async requestQuotaRefresh(dir: string): Promise<void> {
+    const client = await BrokerClient.connect({ dir, start: false });
+    try {
+      // This connection has no other requests. Flush the frame without waiting for usage to finish.
+      client.send({ id: 1, method: 'quota', params: {} });
+      client.socket.end(() => client.disconnect());
+    } catch (error) {
+      client.disconnect();
+      throw error;
+    }
+  }
   async stopBroker(): Promise<void> { await this.call('stop'); }
   disconnect(): void { this.socket.destroy(); }
 }

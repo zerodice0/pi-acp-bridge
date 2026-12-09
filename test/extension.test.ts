@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { agentPath, executableFile } from '../src/agy-executable.ts';
+import type { BrokerStatus } from '../src/broker.ts';
+import { BrokerClient, brokerDirectory } from '../src/broker-client.ts';
+import bridge, { HELLO, QUOTA_REFRESH } from '../src/extension.ts';
+import { atomicJson, readJson, sameProcess } from '../src/processes.ts';
+import { fake, temporary, until } from './helpers.ts';
+
+function setup(t: TestContext) {
+  const env = temporary(t);
+  const home = join(env.dir, 'home');
+  const previous = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+  });
+  const exe = agentPath();
+  const dir = brokerDirectory();
+  mkdirSync(dirname(exe), { recursive: true });
+  symlinkSync(fake, exe);
+  const versions = join(home, 'fake-agy-versions.jsonl');
+  writeFileSync(versions, '');
+  const versionCalls = () => readFileSync(versions, 'utf8').split('\n').filter(Boolean).length;
+  const emit = () => {
+    const events = new EventEmitter();
+    bridge({ events, on() {}, registerCommand() {} } as unknown as ExtensionAPI);
+    return (event: string, version = 1) => {
+      const request: { version: number; reply?: any } = { version };
+      events.emit(event, request);
+      return request.reply;
+    };
+  };
+  return { ...env, exe, dir, emit, versionCalls, state: () => readJson<BrokerStatus>(join(dir, 'broker.json')) };
+}
+
+test('hello checks the broker executable identity and reuses its own probe until the file changes', t => {
+  const env = setup(t);
+  const emit = env.emit();
+  const hello = () => emit(HELLO).agents[0];
+  mkdirSync(env.dir, { recursive: true });
+  const status = { protocol: 1, executableVersion: '9.8.7', executableIdentity: executableFile(env.exe).identity };
+  assert.ok(status.executableIdentity);
+  atomicJson(env.dir, 'broker.json', status);
+  assert.deepEqual(hello(), { id: 'agy', available: true, agentVersion: '9.8.7' });
+  assert.equal(hello().agentVersion, '9.8.7');
+  assert.equal(env.versionCalls(), 0);
+
+  // The target is the same real file, but the broker was configured with a different path.
+  atomicJson(env.dir, 'broker.json', { ...status, executableIdentity: executableFile(fake).identity });
+  assert.equal(hello().agentVersion, '1.0.0');
+  assert.equal(hello().agentVersion, '1.0.0');
+  assert.equal(env.versionCalls(), 1);
+
+  atomicJson(env.dir, 'broker.json', status);
+  unlinkSync(env.exe);
+  copyFileSync(fake, env.exe);
+  chmodSync(env.exe, 0o700);
+  assert.equal(hello().agentVersion, '1.0.0');
+  assert.equal(env.emit()(HELLO).agents[0].agentVersion, '1.0.0');
+  assert.equal(env.versionCalls(), 2);
+
+  unlinkSync(env.exe);
+  assert.deepEqual(hello(), { id: 'agy', available: false, reason: 'agy executable not found' });
+  assert.equal(env.versionCalls(), 2);
+});
+
+test('quota refresh replies synchronously to unsupported versions and does not start a broker', t => {
+  const env = setup(t);
+  const emit = env.emit();
+  assert.deepEqual(emit(QUOTA_REFRESH, 9), { error: 'version', supported: [1] });
+  assert.deepEqual(emit(QUOTA_REFRESH), { version: 1, accepted: false, reason: 'broker not running' });
+  assert.equal(existsSync(env.dir), false);
+  assert.equal(env.versionCalls(), 0);
+});
+
+test('a pi session without a host requests quota refresh and hello shows persisted results and errors', async t => {
+  const env = setup(t);
+  const emit = env.emit();
+  const agent = () => emit(HELLO).agents[0];
+  const failureMarker = join(env.dir, 'fail-quota');
+  const journal = () => readFileSync(join(env.dir, 'fake.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const refresh = () => assert.deepEqual(emit(QUOTA_REFRESH), { version: 1, accepted: true });
+  const options = { dir: env.dir, command: env.exe, quotaFreshMs: 0, quotaIntervalMs: 10 };
+  const broker = await env.connect(undefined, options);
+  try {
+    writeFileSync(failureMarker, '');
+    refresh();
+    const firstError = await until(() => env.state()?.quotaError, 'first quota failure persisted');
+    assert.deepEqual(firstError, { message: 'agy usage failed', at: firstError.at });
+    assert.ok(Number.isFinite(firstError.at));
+    assert.equal(env.state()?.quota, undefined);
+    assert.equal(Object.hasOwn(agent(), 'quota'), false);
+
+    unlinkSync(failureMarker);
+    const usage = { groups: [{ name: 'Gemini Models', buckets: [
+      { id: 'gemini-weekly', remaining_fraction: 0.4, reset_time: '2030-05-06T07:08:09Z' },
+      { remaining_fraction: 0, reset_time: 'invalid' }, { remaining_fraction: 1 },
+    ] }], account: 'fixture account' };
+    writeFileSync(join(env.dir, 'quota-response.json'), JSON.stringify({ command: { data: usage } }));
+    refresh();
+    const snapshot = await until(() => env.state()?.quota, 'successful quota persisted');
+    assert.equal(env.state()?.quotaError, undefined);
+    assert.deepEqual(env.state()?.executableIdentity, executableFile(env.exe).identity);
+    const versionCalls = env.versionCalls();
+    const initial = agent();
+    assert.equal(initial.agentVersion, '1.0.0');
+    assert.deepEqual(initial.quota, { fetchedAt: snapshot.at, groups: [
+      { id: 'gemini-weekly', label: 'Gemini Models', remainingFraction: 0.4, resetAt: Date.parse('2030-05-06T07:08:09Z') },
+      { id: 'group:Gemini Models:1', label: 'Gemini Models', remainingFraction: 0 },
+      { id: 'group:Gemini Models:2', label: 'Gemini Models', remainingFraction: 1 },
+    ] });
+    assert.equal(env.versionCalls(), versionCalls);
+
+    writeFileSync(failureMarker, '');
+    refresh();
+    const failure = await until(() => env.state()?.quotaError, 'next quota failure persisted');
+    assert.ok(failure.at > snapshot.at);
+    assert.deepEqual(agent().quota, { ...initial.quota, error: 'agy usage failed', errorAt: failure.at });
+    assert.deepEqual(env.state()?.quota, snapshot);
+    assert.doesNotMatch(readFileSync(join(env.dir, 'broker.json'), 'utf8'), /fixture (stderr|account)/);
+
+    unlinkSync(failureMarker);
+    refresh();
+    const updated = await until(() => {
+      const state = env.state();
+      return state?.quota && !state.quotaError ? state.quota : undefined;
+    }, 'successful retry clears quota failure');
+    assert.ok(updated.at > snapshot.at);
+    assert.deepEqual(agent().quota, { ...initial.quota, fetchedAt: updated.at });
+    await sleep(75);
+    assert.deepEqual(journal().map(row => row.event), ['quota', 'quota', 'quota', 'quota']);
+  } finally {
+    await broker.stopBroker().finally(() => broker.disconnect());
+  }
+});
+
+test('refresh uses the existing freshness window and leaves no broker connection open', async t => {
+  const env = setup(t);
+  const emit = env.emit();
+  const broker = await env.connect(undefined, { dir: env.dir, command: env.exe, idleMs: 1_000 });
+  const { broker: identity } = (await broker.status());
+  try { assert.ok(await broker.quota()); }
+  finally { broker.disconnect(); }
+  assert.deepEqual(emit(QUOTA_REFRESH), { version: 1, accepted: true });
+  await until(() => !sameProcess(identity), 'idle broker exits after refresh disconnect');
+  assert.equal(readFileSync(join(env.dir, 'fake.jsonl'), 'utf8').trim().split('\n').length, 1);
+  assert.deepEqual(emit(QUOTA_REFRESH), { version: 1, accepted: false, reason: 'broker not running' });
+  await assert.rejects(BrokerClient.connect({ dir: env.dir, start: false }));
+});

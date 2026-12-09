@@ -414,7 +414,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 
 **브로커와 호스트 사이의 프로토콜**
 
-브로커 프로토콜은 이 패키지 안의 내부 프로토콜이고, 다른 확장이 쓰는 공개 계약(5절)이 아닙니다. 한 줄에 JSON 하나씩 주고받으며, 연결 직후 `{ "hello": { "protocol": 1 } }`로 버전을 맞춥니다. 호스트는 자기가 소유한 세션에 대한 ACP 요청(`session/new`, `prompt`, `cancel`, `set_mode`, `set_config_option`, `resume`, `load`, `close`)과 읽기 전용 상태 조회만 보낼 수 있습니다.
+브로커 프로토콜은 이 패키지 안의 내부 프로토콜이고, 다른 확장이 쓰는 공개 계약(5절)이 아닙니다. 한 줄에 JSON 하나씩 주고받으며, 연결 직후 `{ "hello": { "protocol": 1 } }`로 버전을 맞춥니다. 호스트는 자기가 소유한 세션에 대한 ACP 요청(`session/new`, `prompt`, `cancel`, `set_mode`, `set_config_option`, `resume`, `load`, `close`)을 보내거나 브로커 상태를 조회할 수 있습니다. 할당량 조회 요청(`quota`)은 특정 세션과 무관하며 세션 제어 권한을 추가하지 않습니다.
 
 ## 5. 공개 계약 (`pi.events`)
 
@@ -427,7 +427,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 
 ### 5.2 `pi-acp-bridge:hello:v1`
 
-팀장 쪽 pi-team이 브리지가 있는지, 어떤 에이전트를 쓸 수 있는지 확인합니다.
+다른 확장이 브리지가 있는지, 어떤 에이전트를 쓸 수 있는지 확인하고 마지막으로 저장된 모델 목록과 할당량을 읽습니다.
 
 ```ts
 // 보내는 쪽이 만드는 객체
@@ -435,13 +435,19 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
     version: 1,
     bridgeVersion: string,                 // 패키지 버전
     agents: { id: "agy"; available: boolean; agentVersion?: string; reason?: string;
-              models?: { id: string; efforts: string[] }[]; modelsAt?: string }[],
+              models?: { id: string; efforts: string[] }[]; modelsAt?: string;
+              quota?: { fetchedAt: number;
+                        groups: { id: string; label: string; remainingFraction: number; resetAt?: number }[];
+                        error?: string; errorAt?: number } }[],
     hostCommand: string[],                 // 헤드리스 호스트 실행 명령과 기본 인자
 } }
 ```
 
-- `models`는 공유 브로커가 마지막으로 연 세션의 ACP 설정 항목(`model`, `thought_level`)에서 읽어 `broker.json`에 저장해 둔 목록이고, `modelsAt`은 그 시각입니다. `hello`는 동기로 답해야 하므로 새로 조회하지 않으며, 아직 세션을 연 적이 없으면 비어 있습니다. 목록은 계정과 플랜에 따라 다릅니다.
-- `available`은 지원하는 OS인지, Node.js에서 실행 중인 pi의 설치 폴더와 버전으로 호스트를 띄울 수 있는지, `agy --version`이 성공하는지로 판단합니다. 호스트 실행 환경을 지원하지 않으면 `reason`을 반환하고 `hostCommand`는 비웁니다. 로그인 여부는 run 시작 때 드러납니다.
+- `models`는 공유 브로커가 마지막으로 연 세션의 ACP 설정 항목(`model`, `thought_level`)에서 읽어 `broker.json`에 저장해 둔 목록이고, `modelsAt`은 그 시각입니다. 아직 세션을 연 적이 없으면 목록을 생략합니다. 목록은 계정과 플랜에 따라 다릅니다.
+- `quota`는 같은 `broker.json`에 저장된 마지막 성공 결과입니다. `hello`는 모델과 할당량을 동기로 읽어 답하며 새로 조회하지 않습니다. `fetchedAt`은 조회에 성공한 시각(Unix 밀리초)입니다. 실행 중인 agy 세션이 있을 때만 브로커가 3분마다 자동으로 조회합니다.
+- 할당량 버킷 하나를 `groups`의 항목 하나로 옮깁니다. `id`는 버킷 ID이고, 없으면 `group:<label>:<순번>`을 씁니다. 순번은 같은 이름에서 ID가 없는 버킷끼리 1부터 매깁니다. `label`은 그룹 이름이고, 없으면 `agy`를 씁니다. `remainingFraction`은 0부터 1까지의 잔여 비율입니다. `resetAt`은 초기화 시각(Unix 밀리초)이며, 원래 값이 없거나 파싱할 수 없으면 생략합니다.
+- 마지막 조회가 실패했다면 직전 성공 결과에 짧은 `error` 메시지와 실패 시각 `errorAt`(Unix 밀리초)을 함께 보냅니다. 다음 조회가 성공하면 두 필드를 지웁니다. 성공한 적이 없으면 오류가 기록되어 있어도 `quota`를 생략합니다. 실패 시각을 성공 시각으로 쓰지 않습니다.
+- `available`은 지원하는 OS와 Node.js 기반 pi 호스트 실행 환경을 확인한 뒤 판단합니다. 브로커가 저장한 `executableVersion`은 실행 파일의 절대 경로, 실제 경로, 장치 번호, inode, 크기, 나노초 단위 수정·상태 변경 시각이 모두 같을 때 사용합니다. 브로커의 버전을 쓸 수 없으면 파일이 바뀌지 않은 동안 같은 pi 프로세스의 직전 `agy --version` 결과를 재사용하고, 그 결과도 없으면 `agy --version`을 실행합니다. 실행 파일이 없으면 `agy executable not found`를 반환합니다. 호스트 실행 환경을 지원하지 않으면 `reason`을 반환하고 `hostCommand`는 비웁니다. 로그인 여부는 run 시작 때 드러납니다.
 - 보내는 시점: 확장을 불러오는 순서는 정해져 있지 않으므로, 확장 로드 중에는 보내지 않습니다. pi-team은 `session_start` 처리가 끝난 뒤 처음 역할 목록을 만들거나 `agy` 역할을 실행할 때 보내고, 결과를 세션 동안 기억합니다. `/reload` 뒤에는 다시 보냅니다.
 
 **호스트 실행 인자**
@@ -532,6 +538,18 @@ type Usage = { input: number; output: number; cacheRead: number; cacheWrite: num
 - **`control`**: steer가 보내졌는지(`sent`), 승인 대기 등으로 미뤄지거나 follow-up으로 바뀌었는지(`deferred`, `reason`에 이유), interrupt·stop 때 대기열에서 버려졌는지(`dropped`)를 알립니다. 호출자는 버려진 지시(팀 우편 등)를 다시 넘길지 판단할 수 있습니다.
 - **`usage`**: prompt 응답마다 보냅니다. `responses`는 지금까지 받은 prompt 응답 수입니다. 세션 파일의 assistant 메시지 usage도 pi 형식(`usage.input` 등, `cost.total: 0`)으로 적습니다.
 - **`end.stopReason` 해석**은 호출자 몫입니다. `cancelled`이면 `cancelledBy`로 interrupt와 stop을 구분합니다. 제한 시간 같은 호출자 쪽 사유는 호출자가 이미 압니다.
+
+### 5.6 `pi-acp-bridge:quota:refresh:v1`
+
+```ts
+{ version: 1, reply?: { version: 1; accepted: true } |
+                      { version: 1; accepted: false; reason: "broker not running" } |
+                      { error: "version"; supported: [1] } }
+```
+
+- 일반 pi 세션과 헤드리스 호스트 모두에서 보낼 수 있습니다. 브리지는 `reply`를 동기로 채웁니다. 실행 중인 브로커의 소켓과 프로세스를 확인하면 `accepted: true`로 답하고, 비동기로 연결해 조회를 요청한 뒤 바로 연결을 닫습니다. 브로커가 없으면 `accepted: false`로 답하며 새로 띄우지 않습니다.
+- `accepted: true`는 조회를 요청한다는 뜻이며, 요청 전달이나 조회 성공을 보장하지 않습니다. 브로커는 기존 할당량 조회와 같은 신선도 규칙을 적용하고, 마지막 성공 결과나 조회 시도가 2분 45초보다 새로우면 다시 조회하지 않습니다. 진행 중인 조회가 있으면 같은 조회를 사용합니다.
+- 이 이벤트는 조회 결과를 반환하거나 별도 이벤트로 보내지 않습니다. 브로커가 `broker.json`에 결과를 저장하면 이후 `hello`에서 읽을 수 있습니다. 이 요청으로 세션이 열리거나 주기 조회가 시작되지는 않습니다.
 
 ## 6. 보안과 공개 저장소 규칙
 
