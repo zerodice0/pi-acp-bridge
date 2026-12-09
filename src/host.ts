@@ -7,6 +7,7 @@ import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, S
 import bridge from './extension.ts';
 import type { HostBinding } from './extension.ts';
 import { sweepGatewaySockets } from './gateway.ts';
+import { supportedOS, unsupportedOS } from './processes.ts';
 import { assistant, LOCAL_MODEL, PROVIDER } from './transcript.ts';
 
 function args(argv: string[]) {
@@ -38,7 +39,7 @@ function localError() {
 }
 
 async function main() {
-  if (process.platform !== 'linux') throw new Error('Unsupported OS: pi-acp-bridge requires Linux');
+  if (!supportedOS) throw new Error(unsupportedOS);
   const { cwd, sessionFile, extensions } = args(process.argv.slice(2));
   await sweepGatewaySockets();
   process.chdir(cwd);

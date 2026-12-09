@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cpSync, linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, linkSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { processInfo, sameProcess, signal } from '../src/processes.ts';
+import { processInfo, sameProcess, signal, socketPathLimit, stopStaleGroup, tryFileLock, withFileLock } from '../src/processes.ts';
 import { BrokerClient } from '../src/broker-client.ts';
 import type { IncomingRequest } from '../src/broker-client.ts';
 import { hashSecret, OwnerStore } from '../src/owners.ts';
@@ -31,6 +31,53 @@ test('concurrent autostart leaves one detached broker and starts one agent lazil
   assert.equal(status.agy?.group, broker.group);
   assert.equal(env.journal().filter(row => row.event === 'start').length, 1);
   assert.equal(env.journal().filter(row => row.method === 'initialize').length, 1);
+});
+
+test('checks broker socket length in UTF-8 bytes without truncating the OS limit', async t => {
+  const env = temporary(t);
+  const space = socketPathLimit - Buffer.byteLength(join(env.dir, 'x', 'broker.sock')) + 1;
+  const prefix = 'é' + 'x'.repeat(space - 2);
+  const dir = join(env.dir, prefix);
+  const client = await env.connect(undefined, { dir });
+  await assert.rejects(env.connect(undefined, { dir: `${dir}x` }), /Broker socket path exceeds the Unix socket limit/);
+  await client.stopBroker();
+});
+
+test('stale group cleanup ignores a live PID and group with a different start identity', async t => {
+  const env = temporary(t);
+  const child = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { cwd: env.dir, detached: true, stdio: 'ignore' });
+  const identity = processInfo(child.pid!)!;
+  env.track(identity);
+  assert.equal(identity.pid, identity.group);
+  const stale = { ...identity, start: identity.start.replace(/:\d+$/, ':0') };
+  assert.equal(sameProcess(stale), false);
+  await stopStaleGroup(stale);
+  assert.ok(sameProcess(identity));
+});
+
+test('ownership lock serializes independent processes and releases on SIGKILL', async t => {
+  const env = temporary(t);
+  const module = new URL('../src/processes.ts', import.meta.url).href;
+  const file = join(env.dir, 'owners.lock');
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', `
+    import { tryFileLock } from ${JSON.stringify(module)};
+    if (!tryFileLock(${JSON.stringify(file)})) process.exit(1);
+    console.log('locked'); setInterval(() => {}, 1000);
+  `], { cwd: env.dir, stdio: ['ignore', 'pipe', 'inherit'] });
+  // This child shares the test runner's group; clean it directly rather than tracking its group.
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.once('data', () => resolve());
+    child.once('exit', code => reject(new Error(`Lock fixture exited with code ${code}`)));
+    child.once('error', reject);
+  });
+  assert.equal(tryFileLock(file), undefined);
+  let entered = false;
+  const waiting = withFileLock(file, () => { entered = true; return 'acquired'; });
+  await sleep(50);
+  assert.equal(entered, false);
+  child.kill('SIGKILL');
+  assert.equal(await waiting, 'acquired');
 });
 
 test('stale lock and socket are replaced and previous ACP group is stopped before new sessions', async t => {
@@ -180,6 +227,7 @@ test('two protocol versions share owners, drain only new, and refuse overlapping
   const v2 = join(env.dir, 'broker-v2');
   const nextCode = join(env.dir, 'next');
   cpSync(fileURLToPath(new URL('../src/', import.meta.url)), nextCode, { recursive: true });
+  symlinkSync(fileURLToPath(new URL('../node_modules/', import.meta.url)), join(nextCode, 'node_modules'));
   const protocol = join(nextCode, 'protocol.ts');
   writeFileSync(protocol, readFileSync(protocol, 'utf8').replace('export const PROTOCOL = 1;', 'export const PROTOCOL = 2;'));
   const { BrokerClient: Next } = await import(pathToFileURL(join(nextCode, 'broker-client.ts')).href) as typeof import('../src/broker-client.ts');
@@ -281,8 +329,10 @@ test('broker passes only the allowlisted environment to the agent', async t => {
     await client.open('example', opts(env.dir));
     const startup = env.journal().find(row => row.event === 'start');
     assert.ok(startup);
-    assert.deepEqual(startup.env.sort(), ['HOME', 'LANG', 'LANGUAGE', 'LC_ALL', 'LOGNAME', 'PATH', 'SHELL', 'TZ', 'USER', 'XDG_TEST_BRIDGE']);
-    assert.equal(startup.cwd, env.dir);
+    // macOS can add a Core Foundation locale setting during process startup.
+    const names = (startup.env as string[]).filter(name => process.platform !== 'darwin' || name !== '__CF_USER_TEXT_ENCODING');
+    assert.deepEqual(names.sort(), Object.keys(allowed).sort());
+    assert.equal(startup.cwd, realpathSync(env.dir));
   } finally {
     for (const key of Object.keys(process.env)) delete process.env[key];
     Object.assign(process.env, original);

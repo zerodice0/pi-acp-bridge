@@ -41,5 +41,8 @@
     "extensions": [
       "./src/extension.ts"
     ]
+  },
+  "dependencies": {
+    "koffi": "3.5.0"
   }
 }

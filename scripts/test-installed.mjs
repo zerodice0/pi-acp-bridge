@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { BrokerClient } from '../src/broker-client.ts';
-import { groupMembers, readJson, stopStaleGroup } from '../src/processes.ts';
+import { groupMembers, processesUnder, readJson, sameProcess, signal, stopStaleGroup } from '../src/processes.ts';
 
 assert.ok(process.argv[2], 'Usage: npm run test:installed -- /path/to/pi');
 const pi = resolve(process.argv[2]);
 const root = fileURLToPath(new URL('..', import.meta.url));
-const tmp = mkdtempSync(join(tmpdir(), 'pabi-'));
+const tmp = realpathSync(mkdtempSync('/tmp/pabi-'));
 const agentDir = join(tmp, 'agent');
 const pkgDir = join(agentDir, 'npm', 'node_modules', 'pi-acp-bridge');
 const home = join(tmp, 'home');
@@ -55,7 +54,13 @@ const exited = async record => {
 try {
   for (const dir of [pkgDir, exeDir, cwd]) mkdirSync(dir, { recursive: true });
   for (const name of ['package.json', 'src']) cpSync(join(root, name), join(pkgDir, name), { recursive: true });
-  assert.ok(!existsSync(join(pkgDir, 'node_modules')));
+  // Stage only the runtime dependency and its prebuild; the host must borrow pi from the installed CLI.
+  const modules = join(pkgDir, 'node_modules');
+  for (const name of ['koffi', `@koromix/koffi-${process.platform}-${process.arch}`]) {
+    mkdirSync(resolve(modules, name, '..'), { recursive: true });
+    cpSync(join(root, 'node_modules', name), join(modules, name), { recursive: true });
+  }
+  assert.ok(!existsSync(join(modules, '@earendil-works')));
   symlinkSync(fixture('fake-agy.mjs'), join(exeDir, 'agy'));
   const installed = spawnSync(pi, ['install', pkgDir], { cwd, env, encoding: 'utf8', timeout: 15_000 });
   assert.equal(installed.status, 0, installed.stderr || String(installed.error ?? ''));
@@ -107,5 +112,10 @@ try {
       await stopStaleGroup(state.broker);
       assert.equal(groupMembers(state.broker.group).length, 0);
     }
-  } finally { rmSync(tmp, { force: true, recursive: true }); }
+  } finally {
+    try {
+      for (const id of processesUnder(tmp)) if (sameProcess(id)) signal(id.pid, 'SIGKILL');
+      await until(() => !processesUnder(tmp).length, 'installed fixture processes to exit');
+    } finally { rmSync(tmp, { force: true, recursive: true }); }
+  }
 }
