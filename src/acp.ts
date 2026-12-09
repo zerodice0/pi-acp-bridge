@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Disconnected, JsonLines, object, Requests } from './protocol.ts';
 import type { Data, RpcId } from './protocol.ts';
 
+export const ACP_CLOSE_MS = 5_000;
 export const initializeParams = {
   protocolVersion: 1,
   clientInfo: { name: 'pi-acp-bridge', version: '0.0.0' },
@@ -39,10 +40,10 @@ export class AcpClient {
     if (reply.protocolVersion !== 1) throw new Error('Incompatible ACP protocol version');
     return reply;
   }
-  request(method: string, params: Data): Promise<unknown> {
+  request(method: string, params: Data, signal?: AbortSignal): Promise<unknown> {
     if (this.gone) return Promise.reject(new Disconnected('ACP agent disconnected'));
     return this.requests.request(data => this.wire.send(data), { jsonrpc: '2.0', method, params },
-      method === 'initialize' ? 12_000 : method === 'session/close' ? 5_000 : undefined);
+      method === 'initialize' ? 12_000 : method === 'session/close' ? ACP_CLOSE_MS : undefined, signal);
   }
   notify(method: string, params: Data): void { this.wire.send({ jsonrpc: '2.0', method, params }); }
   answer(id: RpcId, result: unknown): void { this.wire.send({ jsonrpc: '2.0', id, result }); }

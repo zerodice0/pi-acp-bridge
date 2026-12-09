@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -110,6 +110,12 @@ function prompt(id, session, text) {
     return;
   }
   session.turn.set(id, request);
+  if (text === 'ignore-cancel') return;
+  if (existsSync(join(cwd, 'crash-every-prompt'))) {
+    say(session.id, 'partial');
+    delay(20, () => process.exit(19));
+    return;
+  }
   if (text === 'hold') { request.timer = delay(2_000, final); return; }
   if (text === 'permission' || text === 'mcp') { permission(session, () => { request.timer = delay(180, final); }, text === 'mcp'); return; }
   if (text === 'question') {
@@ -141,7 +147,8 @@ function prompt(id, session, text) {
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   if (!method) { requests.get(id)?.(result); requests.delete(id); return; }
-  journal('incoming', { method, sessionId: params?.sessionId, prompt: params?.prompt?.[0]?.text, mode: params?.modeId, meta: params?._meta });
+  journal('incoming', { method, sessionId: params?.sessionId, prompt: params?.prompt?.[0]?.text, mode: params?.modeId, meta: params?._meta,
+    configId: params?.configId, value: params?.value });
   if (method === 'initialize') {
     if (params.clientCapabilities?.elicitation?.form === undefined) return reject(id, -32602, 'Missing forms capability');
     return response(id, { protocolVersion: 1, agentInfo: { name: 'fixture', version: existsSync(join(cwd, 'new-version')) ? '2.0.0' : '1.0.0' },
@@ -153,10 +160,19 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (!session) return id === undefined ? undefined : reject(id, -32020, 'Session is closed');
   if (method === 'session/prompt') return prompt(id, session, params.prompt[0].text);
   if (method === 'session/cancel') {
+    if (existsSync(join(cwd, 'ignore-cancel'))) return;
     for (const active of session.turn.values()) done(session, active, 'cancelled');
     return;
   }
-  if (method === 'session/close') { sessions.delete(params.sessionId); return response(id); }
+  if (method === 'session/close') {
+    for (const active of session.turn.values()) clearTimeout(active.timer);
+    sessions.delete(params.sessionId);
+    return response(id);
+  }
+  if (method === 'session/set_config_option' && existsSync(join(cwd, 'crash-config'))) {
+    unlinkSync(join(cwd, 'crash-config'));
+    process.exit(19);
+  }
   if (method === 'session/set_mode') session.mode = params.modeId;
   if (method === 'session/set_mode' || method === 'session/set_config_option') return response(id);
   reject(id, -32601, 'Unrecognized fixture command');

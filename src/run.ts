@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { BrokerClient } from './broker-client.ts';
 import type { BrokerEvents, ConnectOptions, IncomingRequest } from './broker-client.ts';
 import { approve, assertWritable } from './approval.ts';
@@ -12,6 +13,7 @@ import type { QuotaSnapshot } from './quota.ts';
 export type RunState = 'starting' | 'idle' | 'running' | 'awaiting_answer' | 'reconnecting' | 'paused' | 'stopped' | 'failed';
 export type Ownership = Pick<SessionHandle, 'sessionId' | 'ownerSecret'>;
 export const readOwnership = (runDir: string): Ownership | undefined => readJson(join(runDir, 'acp-session.json'));
+export const CANCEL_DRAIN_MS = 2_000;
 export const RECOVERY_PROMPT = 'The previous turn was interrupted by a connection loss. Continue from where you left off.';
 export interface RunOptions {
   runId: string;
@@ -68,7 +70,7 @@ export class Run {
   private connection?: BrokerClient;
   private generation = 0;
   private turn?: Turn;
-  private recovering?: Promise<void>;
+  private consecutiveLosses = 0;
   private control?: 'interrupt' | 'stop';
   private terminating?: Promise<void>;
   private readonly steers: Steer[] = [];
@@ -95,39 +97,51 @@ export class Run {
   async start(): Promise<void> {
     if (this.started || ended(this.state)) return;
     this.started = true;
+    const initial = { value: this.options.prompt ?? '', sequence: 0 };
+    if (this.options.prompt !== undefined) this.queueFollowUp(initial);
+    let connectionTag: number | undefined;
     this.emit({ type: 'state', state: 'starting' });
     try {
-      const client = await this.connect();
-      if (ended(this.state)) return;
+      const pending = this.connect();
+      connectionTag = this.generation;
+      const client = await pending;
+      if (ended(this.state) || this.control) return;
       const options = this.options;
       const params = this.sessionParams();
       let handle: SessionHandle | undefined;
-      let prompt = options.prompt;
       if (options.resume) {
         try { handle = await this.call('session/resume', params, () => client.resume(options.runId, options.resume!, params)); }
         catch {
           try { handle = await this.call('session/load', params, () => client.load(options.runId, options.resume!, params)); }
           catch {
             this.emit({ type: 'notice', message: 'Previous session could not be resumed or loaded; starting a new session' });
-            prompt = [options.previousResult ? `Previous result:\n${options.previousResult}` : '', prompt ?? ''].filter(Boolean).join('\n\n');
+            const value = [options.previousResult ? `Previous result:\n${options.previousResult}` : '', options.prompt ?? ''].filter(Boolean).join('\n\n');
+            if (options.prompt !== undefined) initial.value = value;
+            else this.queueFollowUp({ value, sequence: initial.sequence });
           }
         }
       }
       handle ??= await this.call('session/new', params, () => client.open(options.runId, params));
-      if (ended(this.state)) return;
+      if (ended(this.state) || this.control) return;
       this.record(handle);
       for (const params of this.earlyUpdates.splice(0)) if (params.sessionId === handle.sessionId) this.onUpdate(params);
-      await this.ensureDefault(client, handle);
-      if (options.model) await this.call('session/set_config_option', { configId: 'model', value: options.model },
-        () => client.setConfigOption(handle, 'model', options.model!));
-      if (options.effort) await this.call('session/set_config_option', { configId: 'thought_level', value: options.effort },
-        () => client.setConfigOption(handle, 'thought_level', options.effort!));
-      if (ended(this.state) || this.recovering) return;
-      this.quotaBefore = this.readQuota(client, 'before');
-      this.setState('idle');
-      if (prompt !== undefined) this.begin(prompt);
-      else this.pump();
-    } catch (error) { if (!this.recovering && !ended(this.state)) this.fail(error); }
+      await this.configure(client, handle);
+      if (ended(this.state) || this.control || this.generation !== connectionTag) return;
+      this.ready(client);
+    } catch (error) {
+      if (!this.control && !ended(this.state) && this.generation === connectionTag) this.fail(error);
+    }
+  }
+  private ready(client: BrokerClient, interrupted = false): void {
+    this.quotaBefore ??= this.readQuota(client, 'before');
+    if (interrupted) this.begin(RECOVERY_PROMPT, true);
+    else {
+      const next = this.followUps.shift()?.value;
+      if (next === undefined) {
+        this.setState('idle');
+        this.pump();
+      } else this.begin(next);
+    }
   }
   steer(value: string): boolean {
     if (ended(this.state) || this.control) return false;
@@ -162,11 +176,20 @@ export class Run {
       if (client && handle && this.state !== 'reconnecting') {
         const turn = this.turn;
         const done = turn && this.cancelDrain ? this.cancelDrain.promise : undefined;
+        const timer = new AbortController();
+        let drained = false;
         try {
-          await this.call('session/cancel', {}, () => client.cancel(handle));
-          if (done) await done;
-          if (action === 'stop') await this.call('session/close', {}, () => client.close(handle));
-        } catch (error) { this.emit({ type: 'notice', message: `Could not finish cancelling or closing the ACP session: ${safeMessage(error)}` }); }
+          drained = await Promise.race([
+            this.call('session/cancel', {}, () => client.cancel(handle)).then(async () => { await done; return true; }),
+            sleep(CANCEL_DRAIN_MS, false, { signal: timer.signal }),
+          ]);
+          if (!drained) this.emit({ type: 'notice', message: 'ACP cancel deadline elapsed; closing the session' });
+        } catch (error) { this.emit({ type: 'notice', message: `Could not finish cancelling the ACP session: ${safeMessage(error)}` }); }
+        finally { timer.abort(); }
+        if (action === 'stop' || !drained) {
+          try { await this.call('session/close', {}, () => client.close(handle)); }
+          catch (error) { this.emit({ type: 'notice', message: `Could not close the ACP session: ${safeMessage(error)}` }); }
+        }
         await this.quotaBefore;
         await this.readQuota(client, 'after');
       }
@@ -207,10 +230,15 @@ export class Run {
       ...object(object(params._meta).antigravity), systemPrompt: { append },
     } } };
   }
-  private async ensureDefault(client: BrokerClient, handle: SessionHandle): Promise<void> {
+  private async configure(client: BrokerClient, handle: SessionHandle): Promise<void> {
     const modeOption = list(handle.details.configOptions).map(object).find(option => option.category === 'mode' || option.id === 'mode');
     const current = text(object(handle.details.modes).currentModeId) ?? text(modeOption?.currentValue);
     if (current !== 'default') await this.call('session/set_mode', { modeId: 'default' }, () => client.setMode(handle, 'default'));
+    const { model, effort } = this.options;
+    if (model) await this.call('session/set_config_option', { configId: 'model', value: model },
+      () => client.setConfigOption(handle, 'model', model));
+    if (effort) await this.call('session/set_config_option', { configId: 'thought_level', value: effort },
+      () => client.setConfigOption(handle, 'thought_level', effort));
   }
   private record(handle: SessionHandle): void {
     this.log.protect({ ownerSecret: handle.ownerSecret });
@@ -355,6 +383,7 @@ export class Run {
     });
   }
   private tally(turn: Turn, sequence: number, result: PromptResult): void {
+    this.consecutiveLosses = 0;
     turn.usage = addUsage(turn.usage, result.usage);
     this._usage = addUsage(this._usage, result.usage);
     if (sequence > turn.lastSequence) {
@@ -397,19 +426,20 @@ export class Run {
   }
   private onLoss(cause: unknown): void {
     this.cancelDrain?.resolve();
-    if (this.control || ended(this.state) || this.recovering) return;
-    if (!this._session) { this.fail(cause); return; }
+    if (this.control || ended(this.state)) return;
     const handle = this._session;
+    if (!handle) { this.fail(cause); return; }
     const interrupted = this.turn;
     if (interrupted) this.emit({ type: 'usage', turn: interrupted.usage, total: this._usage, stopReason: 'interrupted' });
     this.turn = undefined;
     this.answers.clear();
-    this.demoteSteers();
-    this.setState('reconnecting', safeMessage(cause));
     this.generation++;
     this.connection?.disconnect();
     this.connection = undefined;
-    this.recovering = this.recover(handle, !!interrupted).finally(() => { this.recovering = undefined; });
+    if (++this.consecutiveLosses >= 2) { this.fail(cause); return; }
+    this.demoteSteers();
+    this.setState('reconnecting', safeMessage(cause));
+    void this.recover(handle, !!interrupted);
   }
   private async recover(handle: SessionHandle, interrupted: boolean): Promise<void> {
     let last: unknown;
@@ -421,12 +451,9 @@ export class Run {
         const resumed = await this.call('session/resume', params, () => client.resume(this.options.runId, handle, params));
         if (this.control || ended(this.state)) return;
         this.record(resumed);
-        await this.ensureDefault(client, resumed);
+        await this.configure(client, resumed);
         if (this.control || ended(this.state)) return;
-        this.recovering = undefined;
-        this.setState('idle');
-        if (interrupted) this.begin(RECOVERY_PROMPT, true);
-        else this.pump();
+        this.ready(client, interrupted);
         return;
       } catch (error) { last = error; }
     }

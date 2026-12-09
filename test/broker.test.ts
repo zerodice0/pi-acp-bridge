@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { minimalEnv, processInfo, sameProcess, signal } from '../src/processes.ts';
+import { processInfo, sameProcess, signal } from '../src/processes.ts';
 import { BrokerClient } from '../src/broker-client.ts';
 import type { IncomingRequest } from '../src/broker-client.ts';
+import { hashSecret, OwnerStore } from '../src/owners.ts';
 import { selected } from '../src/protocol.ts';
 import { temporary, until } from './helpers.ts';
 
@@ -170,39 +172,118 @@ test('rejects an incompatible broker protocol without replacing its socket', asy
   assert.equal(env.has('broker.lock'), false);
 });
 
-test('status can see coexisting protocol versions and the old broker drains existing sessions', async t => {
+test('two protocol versions share owners, drain only new, and refuse overlapping resume and load', async t => {
   const env = temporary(t);
   const v1 = join(env.dir, 'broker-v1');
   const v2 = join(env.dir, 'broker-v2');
-  const client = await env.connect(undefined, { dir: v1 });
-  const open = await client.open('before-upgrade', opts(env.dir));
-  mkdirSync(v2);
-  const before = await client.status();
-  // Use the live private broker identity to model the state file of a newer protocol.
-  writeFileSync(join(v2, 'broker.json'), JSON.stringify({ ...before, protocol: 2 }));
-  assert.deepEqual(BrokerClient.statuses(env.dir).map(status => status.protocol), [1, 2]);
-  await assert.rejects(client.open('after-upgrade', opts(env.dir)), /draining/);
-  assert.equal((await client.prompt(open, 'existing session')).stopReason, 'end_turn');
-  await client.close(open);
+  const nextCode = join(env.dir, 'next');
+  cpSync(fileURLToPath(new URL('../src/', import.meta.url)), nextCode, { recursive: true });
+  const protocol = join(nextCode, 'protocol.ts');
+  writeFileSync(protocol, readFileSync(protocol, 'utf8').replace('export const PROTOCOL = 1;', 'export const PROTOCOL = 2;'));
+  const { BrokerClient: Next } = await import(pathToFileURL(join(nextCode, 'broker-client.ts')).href) as typeof import('../src/broker-client.ts');
+  const current = await env.connect(undefined, { dir: v1 });
+  const first = await current.open('original', opts(env.dir));
+  const second = await current.open('another', opts(env.dir));
+  await current.close(second);
+  const ownersFile = join(env.dir, 'owners.json');
+  const ownership = () => JSON.parse(readFileSync(ownersFile, 'utf8'));
+  const initial = ownership();
+  assert.equal(initial.schemaVersion, 1);
+  assert.equal(initial.entries[first.sessionId].hash, hashSecret(first.ownerSecret));
+  assert.equal(initial.entries[first.sessionId].runId, 'original');
+  assert.equal(initial.entries[first.sessionId].createdAt, initial.entries[first.sessionId].lastUsedAt);
+  assert.equal(statSync(ownersFile).mode & 0o777, 0o600);
+  assert.equal(env.has('broker-v1/owners.json'), false);
+  const next = await Next.connect({ ...env.options, dir: v2 });
+  const nextStatus = await next.status();
+  env.track(nextStatus.broker);
+  try {
+    assert.deepEqual(BrokerClient.statuses(env.dir).map(status => status.protocol), [1, 2]);
+    assert.ok(!readFileSync(join(v1, 'broker.json'), 'utf8').includes(initial.entries[first.sessionId].hash));
+    await assert.rejects(current.open('after-upgrade', opts(env.dir)), /draining/);
+    await assert.rejects(next.resume('next', first, opts(env.dir)), /open on another broker/);
+    await assert.rejects(next.load('next', first, opts(env.dir)), /open on another broker/);
+    const resumedOnOld = await current.resume('original broker', second, opts(env.dir));
+    await current.close(resumedOnOld);
+    const loadedOnOld = await current.load('original broker', second, opts(env.dir));
+    await current.close(loadedOnOld);
+    assert.equal((await current.prompt(first, 'existing session')).stopReason, 'end_turn');
+    await current.close(first);
+
+    const rival = await Promise.allSettled([
+      current.resume('old', first, opts(env.dir)), next.load('new', first, opts(env.dir)),
+    ]);
+    assert.equal(rival.filter(result => result.status === 'fulfilled').length, 1);
+    const denied = rival.find(result => result.status === 'rejected');
+    assert.match(denied?.reason?.message, /open on another broker/);
+    await (rival[0].status === 'fulfilled' ? current : next).close(first);
+    const [loaded, newHandle] = await Promise.all([next.load('transferred', first, opts(env.dir)), next.open('next', opts(env.dir))]);
+    const afterLoad = ownership();
+    const resumed = await current.resume('original broker', second, opts(env.dir));
+    const afterResume = ownership();
+    assert.equal(loaded.sessionId, first.sessionId);
+    assert.equal(resumed.sessionId, second.sessionId);
+    for (const handle of [first, second]) {
+      const entry = afterResume.entries[handle.sessionId];
+      assert.equal(entry.createdAt, initial.entries[handle.sessionId].createdAt);
+      assert.equal(entry.hash, initial.entries[handle.sessionId].hash);
+      assert.ok(entry.lastUsedAt > initial.entries[handle.sessionId].lastUsedAt);
+    }
+    assert.ok(afterResume.entries[second.sessionId].lastUsedAt > afterLoad.entries[second.sessionId].lastUsedAt);
+    assert.equal(Object.keys(afterResume.entries).length, 3);
+    assert.ok(!JSON.stringify(afterResume).includes(first.ownerSecret));
+    assert.ok(!readFileSync(join(v2, 'broker.json'), 'utf8').includes(afterResume.entries[newHandle.sessionId].hash));
+    assert.equal(env.has('broker-v2/owners.json'), false);
+  } finally {
+    for (const client of [current, next]) { try { await client.stopBroker(); } finally { client.disconnect(); } }
+  }
+});
+
+test('imports legacy ownership and prunes only when a caller supplies a retention period', async t => {
+  const env = temporary(t);
+  const dir = join(env.dir, 'broker-v1');
+  mkdirSync(dir);
+  const legacy = { sessionId: 'legacy-session', ownerSecret: 'legacy-fixture' };
+  writeFileSync(join(dir, 'owners.json'), JSON.stringify({ [legacy.sessionId]: hashSecret(legacy.ownerSecret) }));
+  const client = await env.connect(undefined, { dir });
+  const resumed = await client.resume('legacy run', legacy, opts(env.dir));
+  assert.equal(resumed.sessionId, legacy.sessionId);
+  await client.close(resumed);
+  const store = new OwnerStore(dir);
+  const old = 1;
+  await store.transaction((entries, save) => {
+    const owner = entries.get(legacy.sessionId)!;
+    assert.equal(owner.runId, 'legacy run');
+    entries.set(legacy.sessionId, { ...owner, createdAt: old, lastUsedAt: old });
+    save();
+  });
+  await assert.doesNotReject(client.status());
+  assert.ok(store.authorizes(legacy.sessionId, legacy.ownerSecret));
+  assert.equal(await store.prune(1_000, 1_001), 0);
+  assert.equal(await store.prune(1_000, 1_002), 1);
+  await store.initialize();
+  await assert.rejects(client.resume('legacy run', legacy, opts(env.dir)), /ownership/);
   await client.stopBroker();
-  await until(() => !sameProcess(before.broker), 'old broker shutdown');
 });
 
 test('broker passes only the allowlisted environment to the agent', async t => {
   const env = temporary(t);
-  process.env.PI_TEAM_TEST = 'ignored';
-  process.env.HERDR_TEST = 'ignored';
-  process.env.BRIDGE_UNLISTED = 'ignored';
-  process.env.XDG_TEST_BRIDGE = 'kept';
+  const original = { ...process.env };
+  const allowed = { PATH: original.PATH!, HOME: original.HOME!, LANG: 'C', LANGUAGE: 'en', LC_ALL: 'C', TZ: 'UTC',
+    USER: 'fixture', LOGNAME: 'fixture', SHELL: '/bin/sh', XDG_TEST_BRIDGE: 'kept' };
   try {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, allowed, { PI_TEAM_TEST: 'ignored', HERDR_TEST: 'ignored', BRIDGE_UNLISTED: 'ignored',
+      TMPDIR: env.dir, NODE_OPTIONS: '--no-warnings', API_TOKEN: 'fixture-only' });
     const client = await env.connect();
     await client.open('example', opts(env.dir));
     const startup = env.journal().find(row => row.event === 'start');
     assert.ok(startup);
-    assert.deepEqual(startup.env.sort(), Object.keys(minimalEnv(process.env)).sort());
+    assert.deepEqual(startup.env.sort(), ['HOME', 'LANG', 'LANGUAGE', 'LC_ALL', 'LOGNAME', 'PATH', 'SHELL', 'TZ', 'USER', 'XDG_TEST_BRIDGE']);
     assert.equal(startup.cwd, env.dir);
   } finally {
-    for (const key of ['PI_TEAM_TEST', 'HERDR_TEST', 'BRIDGE_UNLISTED', 'XDG_TEST_BRIDGE']) delete process.env[key];
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, original);
   }
 });
 
@@ -232,4 +313,85 @@ test('quota reads are shared, stop polling without active prompts, and defer ver
   const idleCount = count();
   await sleep(200);
   assert.equal(count(), idleCount);
+});
+
+test('startup cleans remaining descendants even after the recorded ACP process has exited', async t => {
+  const env = temporary(t);
+  const old = spawn(process.execPath, ['--eval', `
+    const child = require('node:child_process').spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    console.log(child.pid); setInterval(() => {}, 1000);
+  `], { detached: true, cwd: env.dir, stdio: ['ignore', 'pipe', 'ignore'] });
+  const agy = processInfo(old.pid!)!;
+  env.track(agy);
+  const pid = await new Promise<number>(resolve => old.stdout!.once('data', chunk => resolve(Number(String(chunk).trim()))));
+  const descendant = processInfo(pid);
+  env.track(descendant);
+  assert.equal(descendant?.group, agy.group);
+  writeFileSync(join(env.dir, 'broker.json'), JSON.stringify({ agy }));
+  signal(agy.pid, 'SIGKILL');
+  await until(() => !sameProcess(agy), 'recorded agent exit');
+  assert.ok(sameProcess(descendant));
+  const client = await env.connect();
+  assert.equal(sameProcess(descendant), false);
+  await client.stopBroker();
+});
+
+test('failed idle probe and state persistence are logged without killing the broker', async t => {
+  const env = temporary(t);
+  const socket = join(env.dir, 'broker.sock');
+  const backup = join(env.dir, 'parked.sock');
+  const state = join(env.dir, 'broker.json');
+  const client = await env.connect(undefined, { idleMs: 500 });
+  const handle = await client.open('fixture', opts(env.dir));
+  const before = await client.status();
+  const logged = (operation: string) => env.has('broker.log') && readFileSync(join(env.dir, 'broker.log'), 'utf8').includes(operation);
+  unlinkSync(state);
+  mkdirSync(state);
+  try {
+    await client.prompt(handle, 'still working');
+    assert.equal((await client.status()).broker.pid, before.broker.pid);
+    assert.ok(logged('Persist broker state'));
+  } finally { rmdirSync(state); }
+  await client.close(handle);
+  renameSync(socket, backup);
+  mkdirSync(socket);
+  try {
+    client.disconnect();
+    await until(() => logged('Probe broker idle state'), 'logged idle unlink failure');
+    assert.ok(sameProcess(before.broker));
+  } finally { rmdirSync(socket); renameSync(backup, socket); }
+  const again = await env.connect(undefined, { start: false });
+  assert.equal((await again.status()).broker.pid, before.broker.pid);
+});
+
+test('a failed idle rebind is logged and retried without closing accepted connections', async t => {
+  const env = temporary(t);
+  const socket = join(env.dir, 'broker.sock');
+  const alias = join(env.dir, 'backlog.sock');
+  const first = await env.connect(undefined, { idleMs: 60, idleRaceMs: 500 });
+  const before = await first.status();
+  linkSync(socket, alias);
+  first.disconnect();
+  await until(() => !env.has('broker.sock'), 'idle drain');
+  mkdirSync(socket);
+  const accepted = createConnection(alias);
+  try {
+    const reply = await new Promise<string>((resolve, reject) => {
+      accepted.once('connect', () => accepted.write('{"hello":{"protocol":1}}\n'));
+      accepted.once('data', data => resolve(String(data)));
+      accepted.once('error', reject);
+    });
+    assert.equal(JSON.parse(reply).hello.protocol, 1);
+    await until(() => env.has('broker.log') && readFileSync(join(env.dir, 'broker.log'), 'utf8').includes('Rebind broker socket'), 'logged rebind failure');
+    assert.ok(sameProcess(before.broker));
+    assert.equal(accepted.destroyed, false);
+    rmdirSync(socket);
+    await until(() => env.has('broker.sock'), 'listener retry');
+    const next = await env.connect(undefined, { start: false });
+    assert.equal((await next.status()).broker.pid, before.broker.pid);
+  } finally {
+    accepted.destroy();
+    if (env.has('broker.sock') && statSync(socket).isDirectory()) rmdirSync(socket);
+    unlinkSync(alias);
+  }
 });

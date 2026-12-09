@@ -5,6 +5,7 @@ import type { Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { ACP_CLOSE_MS } from './acp.ts';
 import { brokerStatuses } from './broker.ts';
 import type { BrokerOptions, BrokerStatus } from './broker.ts';
 import { minimalEnv, privateDirectory } from './processes.ts';
@@ -134,11 +135,11 @@ export class BrokerClient {
       else answer({ action: 'decline' });
     }
   }
-  private call(method: string, params: Data = {}): Promise<unknown> {
-    return this.requests.request(data => this.send(data), { method, params });
+  private call(method: string, params: Data = {}, timeoutMs?: number): Promise<unknown> {
+    return this.requests.request(data => this.send(data), { method, params }, timeoutMs);
   }
-  private session(method: string, handle: Pick<SessionHandle, 'sessionId' | 'ownerSecret'>, rest: Data = {}): Promise<unknown> {
-    return this.call(`session/${method}`, { ...rest, sessionId: handle.sessionId, ownerSecret: handle.ownerSecret });
+  private session(method: string, handle: Pick<SessionHandle, 'sessionId' | 'ownerSecret'>, rest: Data = {}, timeoutMs?: number): Promise<unknown> {
+    return this.call(`session/${method}`, { ...rest, sessionId: handle.sessionId, ownerSecret: handle.ownerSecret }, timeoutMs);
   }
   open(runId: string, params: SessionParams): Promise<SessionHandle> {
     return this.call('session/new', { ...params, runId }) as Promise<SessionHandle>;
@@ -159,7 +160,7 @@ export class BrokerClient {
   load(runId: string, handle: Pick<SessionHandle, 'sessionId' | 'ownerSecret'>, params: SessionParams): Promise<SessionHandle> {
     return this.session('load', handle, { ...params, runId }) as Promise<SessionHandle>;
   }
-  async close(handle: SessionHandle): Promise<void> { await this.session('close', handle); }
+  async close(handle: SessionHandle): Promise<void> { await this.session('close', handle, {}, ACP_CLOSE_MS + 1_000); }
   status(): Promise<BrokerStatus> { return this.call('status') as Promise<BrokerStatus>; }
   static statuses(root = dirname(brokerDirectory())): BrokerStatus[] { return brokerStatuses(root); }
   quota(): Promise<QuotaSnapshot | null> { return this.call('quota') as Promise<QuotaSnapshot | null>; }

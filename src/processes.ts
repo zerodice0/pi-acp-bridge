@@ -1,6 +1,7 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export interface Identity { pid: number; start: string; group: number }
@@ -28,11 +29,17 @@ export function groupMembers(group: number, except: ReadonlySet<number> = new Se
     .map(processInfo).filter((value): value is Identity => value?.group === group);
 }
 export async function stopStaleGroup(agy?: Identity): Promise<void> {
-  if (!agy || !sameProcess(agy)) return;
+  if (!agy || !bootId || !Number.isSafeInteger(agy.group) || agy.group < 2 ||
+    typeof agy.start !== 'string' || !agy.start.startsWith(`${bootId}:`) || !/^\d+$/.test(agy.start.split(':')[1] ?? '')) return;
   if (agy.group === processInfo(process.pid)?.group) throw new Error('Refusing to stop the current broker process group');
   const members = groupMembers(agy.group);
-  if (!sameProcess(agy)) return;
-  signal(-agy.group, 'SIGTERM');
+  const leader = processInfo(agy.group);
+  const recorded = processInfo(agy.pid);
+  if (recorded && !sameProcess(agy) && recorded.group === agy.group) return;
+  // A newer group leader means this numeric group ID was reused. With no leader,
+  // the original group can still exist until its last child exits.
+  if (leader?.group === agy.group && BigInt(leader.start.split(':')[1]) > BigInt(agy.start.split(':')[1])) return;
+  for (const member of members) if (sameProcess(member)) signal(member.pid, 'SIGTERM');
   for (let i = 0; i < 20 && members.some(sameProcess); i++) await sleep(25);
   // Signal the identified members, not a process group that could have been recycled.
   for (const member of members) if (sameProcess(member)) signal(member.pid, 'SIGKILL');
@@ -55,9 +62,28 @@ export function readJson<T>(file: string): T | undefined {
 export function atomicJson(dir: string, name: string, value: unknown): void {
   const temp = join(dir, `.${name}.${randomUUID()}`);
   writeFileSync(temp, `${JSON.stringify(value)}\n`, { mode: 0o600, flag: 'wx' });
-  renameSync(temp, join(dir, name));
+  try { renameSync(temp, join(dir, name)); }
+  catch (error) { try { unlinkSync(temp); } catch { /* Best-effort cleanup. */ } throw error; }
 }
 export function minimalEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(source).filter(([key, value]) => value !== undefined &&
     /^(PATH|HOME|LANG|LANGUAGE|LC_[A-Z_]+|TZ|USER|LOGNAME|SHELL|XDG_[A-Z_]+)$/.test(key)));
+}
+
+// The helper holds the lock until stdin closes, including when its broker dies.
+export async function withFileLock<T>(file: string, action: () => T): Promise<T> {
+  closeSync(openSync(file, 'a', 0o600));
+  const child = spawn('flock', ['--exclusive', '--timeout', '5', '--no-fork', file, process.execPath,
+    '--eval', 'process.stdin.resume(); process.stdout.write("locked\\n");'], {
+    cwd: dirname(file), stdio: ['pipe', 'pipe', 'ignore'], env: minimalEnv(process.env),
+  });
+  child.stdin.on('error', () => { /* The helper may exit before the pipe closes. */ });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', () => reject(new Error('Could not acquire the ownership lock')));
+      child.stdout.once('data', () => resolve());
+    });
+    return action();
+  } finally { child.stdin.end(); }
 }

@@ -99,25 +99,31 @@ const MAX_FRAME = 16 * 1024 * 1024;
 
 export class Requests {
   private index = 0;
-  private readonly pending = new Map<RpcId, { resolve: (value: unknown) => void; reject: (cause: Error) => void; timer?: NodeJS.Timeout }>();
-  request(send: (data: Data) => void, request: Data, timeoutMs?: number): Promise<unknown> {
+  private readonly pending = new Map<RpcId, { resolve: (value: unknown) => void; reject: (cause: Error) => void; dispose: () => void }>();
+  request(send: (data: Data) => void, request: Data, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
     const id = ++this.index;
     return new Promise((resolve, reject) => {
-      const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      signal?.throwIfAborted();
+      const fail = (cause: Error) => { dispose(); reject(cause); };
+      const abort = () => fail(new RpcError(-32002, 'Session closed'));
+      const timer = timeoutMs === undefined ? undefined : setTimeout(() =>
+        fail(new RpcError(-32004, 'Request timed out')), timeoutMs).unref();
+      const dispose = () => {
         this.pending.delete(id);
-        reject(new RpcError(-32004, 'ACP request timed out'));
-      }, timeoutMs).unref();
-      this.pending.set(id, { resolve, reject, timer });
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      };
+      this.pending.set(id, { resolve, reject, dispose });
+      signal?.addEventListener('abort', abort, { once: true });
       try { send({ ...request, id }); }
-      catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
+      catch (error) { dispose(); reject(error); }
     });
   }
   receive(message: Data): boolean {
     if (!rpcId(message.id)) return false;
     const slot = this.pending.get(message.id);
     if (!slot) return false;
-    this.pending.delete(message.id);
-    clearTimeout(slot.timer);
+    slot.dispose();
     if ('error' in message) {
       const error = object(message.error);
       const detail = text(error.message) ?? 'Request failed';
@@ -127,7 +133,7 @@ export class Requests {
     return true;
   }
   close(cause: Error): void {
-    for (const slot of this.pending.values()) { clearTimeout(slot.timer); slot.reject(cause); }
+    for (const slot of this.pending.values()) { slot.dispose(); slot.reject(cause); }
     this.pending.clear();
   }
 }

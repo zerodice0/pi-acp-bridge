@@ -8,7 +8,7 @@ import { approve } from '../src/approval.ts';
 import { processInfo, sameProcess, signal } from '../src/processes.ts';
 import { cancelled, RpcError, selected } from '../src/protocol.ts';
 import type { Data, McpServer } from '../src/protocol.ts';
-import { readOwnership, RECOVERY_PROMPT, Run } from '../src/run.ts';
+import { CANCEL_DRAIN_MS, readOwnership, RECOVERY_PROMPT, Run } from '../src/run.ts';
 import type { RunEvent, RunOptions } from '../src/run.ts';
 import { temporary, until } from './helpers.ts';
 
@@ -294,3 +294,72 @@ test('broker stop command closes active runs without triggering an automatic res
   assert.deepEqual(prompts(env), ['hold']);
   assert.equal(env.has('broker.lock'), false);
 });
+
+test('first prompt survives first config disconnect and waits for both options after resume', async t => {
+  const env = temporary(t);
+  writeFileSync(join(env.dir, 'crash-config'), '');
+  const { run, events, idle } = createRun(env, { prompt: 'first task', model: 'fixture-model', effort: 'high' });
+  await run.start();
+  await until(() => prompts(env).includes('first task'), 'first prompt after config loss');
+  await idle();
+  assert.deepEqual(prompts(env), ['first task']);
+  assert.equal(events.filter(event => event.type === 'state' && event.state === 'reconnecting').length, 1);
+  const journal = env.journal();
+  const first = journal.find(row => row.method === 'session/set_config_option');
+  const resume = journal.find(row => row.method === 'session/resume');
+  assert.ok(first && resume && first.pid !== resume.pid);
+  assert.deepEqual(journal.filter(row => row.pid === resume.pid && row.method?.startsWith('session/'))
+    .map(row => [row.method, row.configId, row.value]), [
+    ['session/resume', undefined, undefined], ['session/set_config_option', 'model', 'fixture-model'],
+    ['session/set_config_option', 'thought_level', 'high'], ['session/prompt', undefined, undefined],
+  ]);
+  await run.stop();
+});
+
+test('a second consecutive agent loss fails without an unbounded recovery loop', async t => {
+  const env = temporary(t);
+  writeFileSync(join(env.dir, 'crash-every-prompt'), '');
+  const { run, events } = createRun(env, { prompt: 'first task' });
+  await run.start();
+  await until(() => run.state === 'failed', 'failed after two losses');
+  assert.equal(env.journal().filter(row => row.method === 'session/resume').length, 1);
+  assert.equal(events.filter(event => event.type === 'state' && event.state === 'reconnecting').length, 1);
+  assert.deepEqual(prompts(env), ['first task', RECOVERY_PROMPT]);
+  assert.equal(run.message, 'partialpartial');
+});
+
+test('a successful prompt resets the connection loss count', async t => {
+  const env = temporary(t);
+  const { run, idle } = createRun(env, { prompt: 'crash' });
+  await run.start();
+  await idle();
+  assert.equal(run.followUp('crash'), true);
+  await until(() => prompts(env).filter(prompt => prompt === RECOVERY_PROMPT).length === 2, 'second recovery after success');
+  await idle();
+  assert.equal(env.journal().filter(row => row.method === 'session/resume').length, 2);
+  await run.stop();
+});
+
+for (const action of ['interrupt', 'stop'] as const) {
+  test(`${action} closes a session whose pending prompt never answers cancellation`, { timeout: 12_000 }, async t => {
+    const env = temporary(t);
+    writeFileSync(join(env.dir, 'ignore-cancel'), '');
+    const { run, events } = createRun(env, { prompt: 'ignore-cancel' });
+    await run.start();
+    await until(() => prompts(env).includes('ignore-cancel'), 'unresponsive prompt');
+    const client = await env.connect();
+    const before = await client.status();
+    const startedAt = performance.now();
+    await run[action]();
+    assert.ok(performance.now() - startedAt >= CANCEL_DRAIN_MS - 10);
+    assert.equal(run.state, action === 'interrupt' ? 'paused' : 'stopped');
+    assert.ok(events.some(event => event.type === 'notice' && /cancel deadline/.test(event.message)));
+    assert.deepEqual((await client.status()).sessions, []);
+    assert.ok(sameProcess(before.agy));
+    const journal = env.journal().map(row => row.method);
+    const cancel = journal.indexOf('session/cancel');
+    assert.ok(cancel >= 0 && cancel < journal.indexOf('session/close'));
+    const next = await client.open('still available', { cwd: env.dir, mcpServers: [] });
+    assert.equal((await client.prompt(next, 'next task')).stopReason, 'end_turn');
+  });
+}
