@@ -88,7 +88,8 @@ test('ownership is connection-bound and survives broker restart and orderly shut
   const secondBroker = (await next.status()).broker;
   await next.stopBroker();
   await until(() => !sameProcess(secondBroker), 'orderly broker shutdown');
-  assert.equal(env.has('broker.json'), false);
+  assert.ok(env.has('broker.json'));
+  assert.deepEqual(BrokerClient.statuses(env.dir), []);
   const third = await env.connect();
   assert.equal((await third.resume('third', original, opts(env.dir))).sessionId, original.sessionId);
 });
@@ -130,7 +131,8 @@ test('idle timeout holds while connected, then a racing host retries after the s
   assert.equal(sameProcess(status.agy), false);
   next.disconnect();
   await until(() => !env.has('broker.lock'), 'idle shutdown removes lock');
-  assert.equal(env.has('broker.json'), false);
+  assert.ok(env.has('broker.json'));
+  assert.deepEqual(BrokerClient.statuses(env.dir), []);
 });
 
 test('an accept during the idle drain cancels shutdown and restores the socket', async t => {
@@ -239,7 +241,7 @@ test('two protocol versions share owners, drain only new, and refuse overlapping
   }
 });
 
-test('imports legacy ownership and prunes only when a caller supplies a retention period', async t => {
+test('imports legacy ownership and supports explicit pruning', async t => {
   const env = temporary(t);
   const dir = join(env.dir, 'broker-v1');
   mkdirSync(dir);
@@ -249,7 +251,7 @@ test('imports legacy ownership and prunes only when a caller supplies a retentio
   const resumed = await client.resume('legacy run', legacy, opts(env.dir));
   assert.equal(resumed.sessionId, legacy.sessionId);
   await client.close(resumed);
-  const store = new OwnerStore(dir);
+  const store = new OwnerStore(dir, undefined, () => 1_000);
   const old = 1;
   await store.transaction((entries, save) => {
     const owner = entries.get(legacy.sessionId)!;
@@ -259,8 +261,8 @@ test('imports legacy ownership and prunes only when a caller supplies a retentio
   });
   await assert.doesNotReject(client.status());
   assert.ok(store.authorizes(legacy.sessionId, legacy.ownerSecret));
-  assert.equal(await store.prune(1_000, 1_001), 0);
-  assert.equal(await store.prune(1_000, 1_002), 1);
+  assert.equal(await store.prune(1_000, 1_000), 0);
+  assert.equal(await store.prune(1_000, 1_001), 1);
   await store.initialize();
   await assert.rejects(client.resume('legacy run', legacy, opts(env.dir)), /ownership/);
   await client.stopBroker();
@@ -394,4 +396,71 @@ test('a failed idle rebind is logged and retried without closing accepted connec
     if (env.has('broker.sock') && statSync(socket).isDirectory()) rmdirSync(socket);
     unlinkSync(alias);
   }
+});
+
+test('owners expire at the 365-day boundary on startup and before records are saved', async t => {
+  const env = temporary(t);
+  const { OWNER_RETENTION_MS } = await import('../src/owners.ts');
+  let now = OWNER_RETENTION_MS + 20;
+  const hash = hashSecret('fixture-value');
+  const owner = (lastUsedAt: number) => ({ hash, createdAt: 1, lastUsedAt, runId: 'fixture' });
+  const file = join(env.dir, 'owners.json');
+  const entries = () => Object.keys(JSON.parse(readFileSync(file, 'utf8')).entries);
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, entries: { expired: owner(20), recent: owner(21) } }));
+  const store = new OwnerStore(env.dir, undefined, () => now);
+  await store.initialize();
+  assert.deepEqual(entries(), ['recent']);
+  ++now;
+  await store.transaction((owners, save) => {
+    owners.set('new', owner(now));
+    save();
+  });
+  assert.deepEqual(entries(), ['new']);
+});
+
+for (const [name, bad, code] of [
+  ['future schema', '{"schemaVersion":2,"entries":{}}', 'OWNERS_SCHEMA'],
+  ['invalid JSON', 'not-json', 'OWNERS_READ'],
+] as const) test(`broker can open new sessions with ${name} without replacing ownership data`, async t => {
+  const env = temporary(t);
+  writeFileSync(join(env.dir, 'owners.json'), bad);
+  const client = await env.connect();
+  const handle = await client.open('fixture', opts(env.dir));
+  await client.close(handle);
+  await assert.rejects(client.resume('fixture', handle, opts(env.dir)), /ownership/);
+  assert.equal(readFileSync(join(env.dir, 'owners.json'), 'utf8'), bad);
+  assert.match(readFileSync(join(env.dir, 'broker.log'), 'utf8'), new RegExp(code));
+});
+
+test('invalid owner entries are skipped without losing valid entries', async t => {
+  const env = temporary(t);
+  const now = Date.now();
+  const ownerSecret = 'legacy-fixture';
+  const sessionId = 'legacy-session';
+  const row = { hash: hashSecret(ownerSecret), runId: 'example', createdAt: now, lastUsedAt: now };
+  const file = join(env.dir, 'owners.json');
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, entries: { [sessionId]: row, broken: { ...row, hash: 'invalid' } } }));
+  const client = await env.connect();
+  await client.resume('example', { sessionId, ownerSecret }, opts(env.dir));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8')).entries), [sessionId]);
+  assert.match(readFileSync(join(env.dir, 'broker.log'), 'utf8'), /OWNERS_ENTRY/);
+});
+
+test('versioned brokers guard unpublished state and an orphaned agent reservation', async t => {
+  const env = temporary(t);
+  const current = await env.connect(undefined, { dir: join(env.dir, 'broker-v1') });
+  const handle = await current.open('fixture', opts(env.dir));
+  await current.close(handle);
+  const other = join(env.dir, 'broker-v2');
+  mkdirSync(other);
+  const identity = processInfo(process.pid)!;
+  writeFileSync(join(other, 'broker.lock'), JSON.stringify(identity));
+  await assert.rejects(current.resume('fixture', handle, opts(env.dir)), /has not published/);
+  unlinkSync(join(other, 'broker.lock'));
+  writeFileSync(join(other, 'broker.json'), JSON.stringify({ protocol: 2, agy: identity, sessions: [{ sessionId: handle.sessionId }] }));
+  await assert.rejects(current.resume('fixture', handle, opts(env.dir)), /open on another broker/);
+  await assert.rejects(current.load('fixture', handle, opts(env.dir)), /open on another broker/);
+  unlinkSync(join(other, 'broker.json'));
+  assert.equal((await current.resume('fixture', handle, opts(env.dir))).sessionId, handle.sessionId);
+  await current.stopBroker();
 });

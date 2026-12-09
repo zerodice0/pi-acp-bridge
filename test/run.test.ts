@@ -363,3 +363,23 @@ for (const action of ['interrupt', 'stop'] as const) {
     assert.equal((await client.prompt(next, 'next task')).stopReason, 'end_turn');
   });
 }
+
+test('separate idle disconnects recover and reapply the requested configuration', async t => {
+  const env = temporary(t);
+  const { run, idle } = createRun(env, { prompt: 'fixture', model: 'fixture-model', effort: 'high' });
+  await run.start();
+  await idle();
+  const configured = () => env.journal().filter(row => row.method === 'session/set_config_option').map(row => [row.configId, row.value]);
+  for (let i = 1; i <= 2; i++) {
+    const client = await env.connect();
+    const { agy } = await client.status();
+    assert.ok(agy && sameProcess(agy));
+    signal(agy.pid, 'SIGKILL');
+    client.disconnect();
+    await until(() => configured().length === (i + 1) * 2, 'reapplied model and effort');
+    await idle();
+  }
+  assert.deepEqual(configured(), Array.from({ length: 3 }, () => [['model', 'fixture-model'], ['thought_level', 'high']]).flat());
+  assert.deepEqual(prompts(env), ['fixture']);
+  await run.stop();
+});

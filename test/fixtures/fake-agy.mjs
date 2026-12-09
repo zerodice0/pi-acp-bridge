@@ -47,9 +47,9 @@ const permissionOptions = [
   { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
   { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
 ];
-const permission = (session, finish, mcp = false) => {
+const permission = (session, finish, mcp = false, name = 'example') => {
   const callId = `tool-${agentId + 1}`;
-  const toolCall = mcp ? { kind: 'other', rawInput: { ServerName: session.servers[0]?.name, ToolName: 'example', Arguments: {} } } :
+  const toolCall = mcp ? { kind: 'other', rawInput: { ServerName: session.servers[0]?.name, ToolName: name, Arguments: {} } } :
     { kind: 'execute', rawInput: { CommandLine: 'example-command' } };
   session.awaiting = true;
   sendRequest('session/request_permission', session.id, { toolCall: { toolCallId: callId, ...toolCall }, options: permissionOptions }, result => {
@@ -59,6 +59,35 @@ const permission = (session, finish, mcp = false) => {
     if (result?.outcome?.outcome !== 'cancelled') finish?.();
   });
 };
+
+function relay(server, work, sessionId) {
+  const env = Object.fromEntries(server.env.map(pair => [pair.name, pair.value]));
+  const child = spawn(server.command, server.args, { cwd: work, env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'ignore'] });
+  const pending = new Map();
+  let index = 0;
+  children.add(child);
+  child.stdin.on('error', () => {});
+  child.once('exit', () => { journal('relay-exit', { child: child.pid }); children.delete(child); });
+  journal('relay-start', { child: child.pid, sessionId });
+  createInterface({ input: child.stdout }).on('line', line => {
+    const message = JSON.parse(line);
+    pending.get(message.id)?.(message);
+    pending.delete(message.id);
+  });
+  const send = (method, params, id) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  const request = (method, params, callback) => {
+    const id = ++index;
+    pending.set(id, callback);
+    send(method, params, id);
+    return id;
+  };
+  request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } }, result => {
+    journal('relay-initialize', { result });
+    send('notifications/initialized', {});
+    request('tools/list', {}, result => journal('relay-list', { names: result.result?.tools.map(tool => tool.name) }));
+  });
+  return { request, send };
+}
 
 function openSession(id, method, params) {
   const sessionId = params.sessionId ?? `session-${process.pid}-${++sessionNumber}`;
@@ -75,13 +104,18 @@ function openSession(id, method, params) {
       child.once('exit', () => children.delete(child));
       journal('mcp-start', { child: child.pid, sessionId });
     }
-    return { ...server, name };
+    const bridge = server.args?.[0]?.endsWith('/mcp-relay.ts') ? relay(server, params.cwd, sessionId) : undefined;
+    return { ...server, name, bridge };
   });
   sessions.set(sessionId, { id: sessionId, cwd: params.cwd, servers, turn: new Map(), retries: 0, mode: 'default' });
   if (method === 'session/load') say(sessionId, 'replayed history');
   // Opening notifications can precede the session/new response.
   update(sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [] });
-  response(id, { sessionId, modes: { currentModeId: 'default' } });
+  const select = (id, currentValue, values) => ({ id, type: 'select', currentValue, options: values.map(value => ({ value, name: value })) });
+  response(id, { sessionId, modes: { currentModeId: 'default' }, configOptions: [
+    select('model', 'model-fixture', ['model-fixture', 'fixture-model']),
+    select('thought_level', 'low', ['low', 'high']),
+  ] });
 }
 
 function prompt(id, session, text) {
@@ -114,6 +148,21 @@ function prompt(id, session, text) {
   if (existsSync(join(cwd, 'crash-every-prompt'))) {
     say(session.id, 'partial');
     delay(20, () => process.exit(19));
+    return;
+  }
+  if (text.startsWith('gateway:')) {
+    const [_, tool, action] = text.split(':');
+    const bridge = session.servers[0]?.bridge;
+    if (!bridge) return reject(id, -32603, 'Missing bridge');
+    const run = () => {
+      const call = bridge.request('tools/call', { name: tool, arguments: {} }, result => {
+        journal('relay-result', { result });
+        final();
+      });
+      if (action === 'cancel') delay(400, () => bridge.send('notifications/cancelled', { requestId: call }));
+    };
+    if (action === 'approval') permission(session, run, true, tool);
+    else run();
     return;
   }
   if (text === 'hold') { request.timer = delay(2_000, final); return; }
