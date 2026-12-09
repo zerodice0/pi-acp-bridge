@@ -2,10 +2,30 @@
   "name": "pi-acp-bridge",
   "version": "0.0.0",
   "description": "Run ACP agents such as Antigravity CLI (agy) as pi subagents, and expose pi tools to them over MCP",
-  "keywords": ["acp", "antigravity", "agy", "mcp", "subagent", "pi-package"],
+  "keywords": [
+    "acp",
+    "antigravity",
+    "agy",
+    "mcp",
+    "subagent",
+    "pi-package"
+  ],
   "type": "module",
   "private": true,
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/zerodice0/pi-acp-bridge.git" },
-  "engines": { "node": ">=22.19.0" }
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zerodice0/pi-acp-bridge.git"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "6.0.3"
+  },
+  "scripts": {
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  }
 }
