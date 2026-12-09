@@ -15,6 +15,7 @@ export type RunState = 'starting' | 'idle' | 'running' | 'awaiting_answer' | 're
 export type Ownership = Pick<SessionHandle, 'sessionId' | 'ownerSecret'>;
 export const readOwnership = (runDir: string): Ownership | undefined => readJson(join(runDir, 'acp-session.json'));
 export const CANCEL_DRAIN_MS = 2_000;
+const STOP_QUOTA_MS = 1_000;
 export const RECOVERY_PROMPT = 'The previous turn was interrupted by a connection loss. Continue from where you left off.';
 export interface RunOptions {
   runId: string;
@@ -212,8 +213,8 @@ export class Run {
           try { await this.call('session/close', {}, () => client.close(handle)); }
           catch (error) { this.emit({ type: 'notice', message: `Could not close the ACP session: ${safeMessage(error)}` }); }
         }
-        await this.quotaBefore;
-        await this.readQuota(client, 'after');
+        // A pending baseline query can share the broker's slow usage lookup; do not wait for it during shutdown.
+        await this.readQuota(client, 'after', STOP_QUOTA_MS);
       }
       this.generation++;
       client?.disconnect();
@@ -283,8 +284,8 @@ export class Run {
       throw error;
     }
   }
-  private async readQuota(client: BrokerClient, when: 'before' | 'after'): Promise<void> {
-    try { this.emit({ type: 'quota', when, snapshot: await client.quota() }); }
+  private async readQuota(client: BrokerClient, when: 'before' | 'after', timeoutMs?: number): Promise<void> {
+    try { this.emit({ type: 'quota', when, snapshot: await client.quota(timeoutMs) }); }
     catch { /* Quota reporting must not prevent a run or its shutdown. */ }
   }
   private async connect(): Promise<BrokerClient> {

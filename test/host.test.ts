@@ -1,20 +1,21 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { getPackageDir, SessionManager } from '@earendil-works/pi-coding-agent';
 import { BrokerClient } from '../src/broker-client.ts';
-import { sameProcess } from '../src/processes.ts';
+import { processInfo, sameProcess } from '../src/processes.ts';
 import type { Data } from '../src/protocol.ts';
 import { fake, temporary, until } from './helpers.ts';
+import { normalizeSession } from './fixtures/normalize-session.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fixture = (name: string) => join(root, 'test', 'fixtures', name);
-const hostScript = join(root, 'src', 'host.ts');
+const hostCommand = [process.execPath, join(root, 'src', 'launch.mjs'), 'host', getPackageDir()];
 function setup(t: TestContext, install = true) {
   const env = temporary(t);
   const cwd = join(env.dir, 'work');
@@ -36,7 +37,7 @@ function launch(t: TestContext, env: Setup, options: { label?: string; extension
   const session = join(logDir, 'session.jsonl');
   const events = join(env.cwd, `${options.label ?? 'run'}-events.jsonl`);
   const runId = options.label ?? 'run';
-  const child = spawn(process.execPath, ['--require', fixture('no-network.cjs'), hostScript, '-e', fixture('host-driver.mjs'),
+  const child = spawn(process.execPath, ['--require', fixture('no-network.cjs'), ...hostCommand.slice(1), '-e', fixture('host-driver.mjs'),
     ...(options.extensions ?? []).flatMap(path => ['-e', path]), '--session', session, '--cwd', env.cwd], {
     cwd: root, detached: true, env: { PATH: process.env.PATH, HOME: options.home ?? env.home, PI_CODING_AGENT_DIR: env.agent, FIXTURE_EVENTS: events,
       PI_SUBAGENT_CHILD: '1', PI_TEAM_RUN_ID: runId, FIXTURE_PASS: 'fixture-value' }, stdio: 'pipe',
@@ -68,9 +69,9 @@ function launch(t: TestContext, env: Setup, options: { label?: string; extension
     if (child.exitCode !== null) assert.fail(`Host exited: ${stderr}`);
     return all().find(row => row.kind === 'host');
   }, 'host fixture startup');
-  const done = async () => {
+  const done = async (code = 0) => {
     await until(() => child.exitCode !== null || child.signalCode !== null, 'host process exit', 10_000);
-    assert.equal(await exited, 0, stderr);
+    assert.equal(await exited, code, stderr);
     assert.ok(all().some(row => row.kind === 'shutdown'));
     assert.deepEqual(all().filter(row => row.kind === 'network-attempt' || row.kind === 'pi-turn'), []);
   };
@@ -92,7 +93,7 @@ test('host loads only requested extensions, replies synchronously, and records a
   const replies = host.all().filter(row => row.kind === 'reply').map(row => row.reply);
   assert.deepEqual(replies[0], { error: 'version', supported: [1] });
   assert.equal(replies[1].agents[0].available, true);
-  assert.deepEqual(replies[1].hostCommand, [process.execPath, hostScript]);
+  assert.deepEqual(replies[1].hostCommand, hostCommand);
   assert.equal(replies[1].agents[0].models, undefined);
   assert.match(replies[2].error, /read-only/i);
   assert.match(replies[3].error, /conflict/i);
@@ -109,10 +110,14 @@ test('host loads only requested extensions, replies synchronously, and records a
     [['model', 'fixture-model'], ['thought_level', 'low']]);
   assert.ok(journal.some(row => row.method === 'session/close'));
   assert.ok(!journal.find(row => row.event === 'start').env.includes('FIXTURE_PASS'));
+  assert.deepEqual(normalizeSession(rows(host.session)), rows(fixture('acp-session.example.jsonl')));
   const entries = SessionManager.open(host.session).getEntries();
   assert.ok(entries.some(row => row.type === 'model_change' && row.provider === 'acp-agy' && row.modelId === 'fixture-model'));
   const messages = entries.flatMap(entry => entry.type === 'message' ? [entry.message] : []);
   assert.deepEqual(messages.map(msg => msg.role), ['user', 'assistant', 'toolResult', 'assistant']);
+  assert.ok(!entries.some(entry => entry.type === 'custom_message'));
+  assert.deepEqual(host.updates().filter(row => row.type === 'tool' && row.source === 'agent').map(row => row.status),
+    ['in_progress', 'in_progress', 'completed']);
   const last = messages.at(-1)!;
   assert.ok(last.role === 'assistant' && last.usage.cost.total === 0 && last.usage.totalTokens === 3 && last.provider === 'acp-agy');
   assert.ok(!JSON.stringify(rows(join(host.logDir, 'acp-events.jsonl'))).includes('PI_ACP_BRIDGE_TOKEN'));
@@ -140,6 +145,11 @@ test('gateway enforces the filtered list at both ACP approval and MCP calls, and
     await host.done();
     const journal = rows(join(env.brokerDir, 'fake.jsonl'));
     assert.deepEqual(journal.findLast(row => row.event === 'relay-list').names, ['example']);
+    assert.deepEqual(host.all().find(row => row.kind === 'reply').reply.excludedTools, [
+      { name: 'hidden_fixture', reason: 'hidden' }, { name: 'model_only_fixture', reason: 'model-only' },
+      { name: 'nested_fixture', reason: 'calls other tools' }, { name: 'inactive_fixture', reason: 'inactive' },
+      { name: 'read', reason: 'built-in tool' }, { name: 'missing', reason: 'not registered' },
+    ]);
     assert.equal(journal.findLast(row => row.event === 'decision').result.outcome.optionId, label === 'allowed' ? 'allow' : 'deny');
     const reply = journal.findLast(row => row.event === 'relay-result').result;
     const gateway = host.updates().filter(row => row.type === 'tool' && row.source === 'gateway');
@@ -240,6 +250,87 @@ for (const mistake of ['model', 'effort', 'missing-agy', 'broker-start', 'socket
 
 test('the checked-in session example is readable by pi', () => {
   const graph = SessionManager.open(fixture('acp-session.example.jsonl')).getEntries();
-  assert.equal(graph.at(0)?.type, 'model_change');
+  assert.deepEqual(graph.slice(0, 3).map(entry => entry.type), ['model_change', 'thinking_level_change', 'model_change']);
   assert.deepEqual(graph.flatMap(entry => entry.type === 'message' ? [entry.message.role] : []), ['user', 'assistant', 'toolResult', 'assistant']);
+});
+
+test('host launcher rejects a pi release outside the supported series before importing it', t => {
+  const env = temporary(t);
+  writeFileSync(join(env.dir, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.9.0' }));
+  const helloCommand = hostCommand.slice(1, -1);
+  const result = spawnSync(process.execPath, [...helloCommand, env.dir], { encoding: 'utf8', timeout: 3_000 });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Unsupported pi version 1\.9\.0: expected 1\.8\.x/);
+});
+
+test('an extension handler exception is logged without ending the ACP turn', async t => {
+  const env = setup(t);
+  const ext = join(env.dir, 'throws.mjs');
+  writeFileSync(ext, `export default pi => pi.on('tool_result', () => { throw Error('fixture handler failed'); });`);
+  const host = launch(t, env, { extensions: [ext] });
+  await host.ready();
+  host.run({ prompt: 'gateway:example:direct', policy: { exposeTools: ['example'] } });
+  await host.done();
+  assert.match(host.stderr(), /Extension error .*fixture handler failed/);
+  const gateway = host.updates().filter(row => row.type === 'tool' && row.source === 'gateway');
+  assert.deepEqual(gateway.map(row => row.status), ['in_progress', 'completed']);
+  const end = host.updates().filter(row => row.type === 'end');
+  assert.equal(end.length, 1);
+  assert.equal(end[0].stopReason, 'end_turn');
+  assert.equal(end[0].cancelledBy, undefined);
+  assert.ok(rows(join(env.brokerDir, 'fake.jsonl')).find(row => row.event === 'relay-result')?.result.result);
+});
+
+test('a fatal host exception reports one error and aborts an active gateway tool', async t => {
+  const env = setup(t);
+  const ext = join(env.dir, 'fatal.mjs');
+  writeFileSync(ext, `export default pi => pi.events.on('pi-acp-bridge:run:update:v1', event => {
+    if (event.type === 'tool' && event.source === 'gateway' && event.status === 'in_progress') {
+      setTimeout(() => { throw new Error('fixture fatal host failure'); }, 20);
+    }
+  });`);
+  const host = launch(t, env, { extensions: [ext] });
+  await host.ready();
+  host.run({ prompt: 'gateway:long_fixture:direct', policy: { exposeTools: ['long_fixture'] } });
+  await host.done(1);
+  const end = host.updates().filter(row => row.type === 'end');
+  assert.equal(end.length, 1);
+  assert.equal(end[0].stopReason, 'error');
+  assert.equal(end[0].cancelledBy, undefined);
+  assert.equal(end[0].error, 'fixture fatal host failure');
+  assert.ok(host.all().some(row => row.kind === 'tool-aborted'));
+  assert.ok(rows(join(env.brokerDir, 'fake.jsonl')).some(row => row.method === 'session/close'));
+});
+
+test('host startup removes orphaned gateway directories but preserves live or new directories', async t => {
+  const env = setup(t);
+  const root = join(env.home, '.cache', 'pi-acp-bridge', 's');
+  const paths = Object.fromEntries(['dead00', 'legacy', 'live00', 'new000'].map(name => [name, join(root, name)]));
+  for (const path of Object.values(paths)) mkdirSync(path, { recursive: true });
+  const owner = processInfo(process.pid)!;
+  writeFileSync(join(paths.live00, 'host.json'), JSON.stringify(owner));
+  writeFileSync(join(paths.dead00, 'host.json'), JSON.stringify({ ...owner, start: owner.start.replace(/:\d+$/, ':0') }));
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(paths.legacy, old, old);
+  const host = launch(t, env);
+  await host.ready();
+  for (const name of ['dead00', 'legacy']) assert.ok(!existsSync(paths[name]));
+  for (const name of ['live00', 'new000']) assert.ok(existsSync(paths[name]));
+  host.send({ shutdown: true });
+  await host.done();
+});
+
+test('stop is bounded while the shared quota command does not reply', async t => {
+  const env = setup(t);
+  mkdirSync(env.brokerDir, { recursive: true });
+  writeFileSync(join(env.brokerDir, 'hang-quota'), '');
+  const host = launch(t, env);
+  await host.ready();
+  host.run({ prompt: 'gateway:long_fixture:stop', policy: { exposeTools: ['long_fixture'] } });
+  await until(() => host.all().some(row => row.kind === 'tool-running') && rows(join(env.brokerDir, 'fake.jsonl')).some(row => row.event === 'quota'));
+  host.control('stop', 'bounded');
+  await until(() => host.updates().find(row => row.type === 'end'), 'stop with pending quota', 4_000);
+  await host.done();
+  assert.equal(host.updates().find(row => row.type === 'end').cancelledBy, 'stop');
+  assert.ok(rows(join(env.brokerDir, 'fake.jsonl')).some(row => row.method === 'session/close'));
 });

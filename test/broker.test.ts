@@ -453,7 +453,10 @@ test('versioned brokers guard unpublished state and an orphaned agent reservatio
   await current.close(handle);
   const other = join(env.dir, 'broker-v2');
   mkdirSync(other);
-  const identity = processInfo(process.pid)!;
+  const isolated = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { cwd: env.dir, detached: true, stdio: 'ignore' });
+  const identity = processInfo(isolated.pid!)!;
+  env.track(identity);
+  assert.equal(identity.group, identity.pid);
   writeFileSync(join(other, 'broker.lock'), JSON.stringify(identity));
   await assert.rejects(current.resume('fixture', handle, opts(env.dir)), /has not published/);
   unlinkSync(join(other, 'broker.lock'));

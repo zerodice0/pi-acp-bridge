@@ -6,6 +6,7 @@ import type { AssistantMessage, Model } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import bridge from './extension.ts';
 import type { HostBinding } from './extension.ts';
+import { sweepGatewaySockets } from './gateway.ts';
 import { assistant, LOCAL_MODEL, PROVIDER } from './transcript.ts';
 
 function args(argv: string[]) {
@@ -39,6 +40,7 @@ function localError() {
 async function main() {
   if (process.platform !== 'linux') throw new Error('Unsupported OS: pi-acp-bridge requires Linux');
   const { cwd, sessionFile, extensions } = args(process.argv.slice(2));
+  await sweepGatewaySockets();
   process.chdir(cwd);
   for (const path of extensions) await access(await realpath(path), constants.R_OK);
   const agentDir = getAgentDir();
@@ -64,27 +66,44 @@ async function main() {
     scopedModels: [{ model: localModel }], sessionManager: manager, settingsManager: settings, resourceLoader: loader });
   // Even if an extension selects another model, this agent cannot send a provider request.
   session.agent.streamFunction = localError;
-  binding = { session, manager, cwd };
+  const sendCustomMessage = session.sendCustomMessage.bind(session);
+  session.sendCustomMessage = async (message, options) => {
+    if (!options?.triggerTurn && options?.deliverAs !== 'nextTurn') await sendCustomMessage(message, options);
+  };
+  // Keep the agent entry points inert even if a future session path bypasses the input handlers.
+  session.agent.prompt = async () => {};
+  session.agent.continue = async () => {};
+  const hostBinding: HostBinding = { session, manager, cwd };
+  binding = hostBinding;
   const exiting = Promise.withResolvers<void>();
-  let code = 0;
   const shutdown = () => exiting.resolve();
+  const fatal = (reason: unknown) => {
+    hostBinding.fatalError ??= reason instanceof Error ? reason.message : 'ACP host failed';
+    console.error('Fatal ACP host error');
+    shutdown();
+  };
+  process.on('uncaughtException', fatal);
+  process.on('unhandledRejection', fatal);
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
   // Extensions may legitimately wait between run controls with no open sockets yet.
   const keepAlive = setInterval(() => {}, 60_000);
   try {
     await session.bindExtensions({ mode: 'print', shutdownHandler: shutdown,
-      onError: error => { console.error(error.error); code = 1; shutdown(); } });
+      onError: error => { console.error(`Extension error (${error.extensionPath}): ${error.error}`); } });
     await exiting.promise;
-  } finally {
+  } catch (error) { fatal(error); }
+  finally {
     try { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); }
     finally {
       session.dispose();
       clearInterval(keepAlive);
+      process.removeListener('uncaughtException', fatal);
+      process.removeListener('unhandledRejection', fatal);
       process.removeListener('SIGINT', shutdown);
       process.removeListener('SIGTERM', shutdown);
     }
   }
-  process.exit(code);
+  process.exit(hostBinding.fatalError === undefined ? 0 : 1);
 }
 void main().catch(error => { console.error(error instanceof Error ? error.message : 'ACP host failed'); process.exit(1); });

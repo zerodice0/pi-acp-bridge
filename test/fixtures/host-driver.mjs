@@ -41,7 +41,12 @@ export default function fixture(pi) {
     input.on('line', line => {
       const request = JSON.parse(line);
       if (request.shutdown) ctx.shutdown();
-      else if (request.accidentalPrompt) pi.sendUserMessage('This must not start a pi turn');
+      else if (request.accidentalPrompt) {
+        pi.sendUserMessage('This must not start a pi turn');
+        const message = { customType: 'unexpected-turn', content: 'This must not start a custom turn', display: false };
+        pi.sendMessage(message, { triggerTurn: true });
+        pi.sendMessage(message, { deliverAs: 'nextTurn' });
+      }
       else if (request.command) pi.sendUserMessage(`/acp-bridge ${request.command}`, { expandPromptTemplates: true });
       else issue(request.event, request.data);
     });

@@ -4,7 +4,7 @@
 
 `pi-acp-bridge`는 [pi](https://pi.dev) 확장입니다. Antigravity CLI(`agy`) 같은 [ACP](https://agentclientprotocol.com) 에이전트를 pi의 **하위 에이전트**로 실행하고, 허용된 pi 도구를 MCP로 그 에이전트에 제공합니다.
 
-> **상태: P1 브리지 핵심을 구현했습니다.** 공유 브로커와 run 상태 기계를 시험할 수 있습니다. 헤드리스 pi 호스트, 도구 게이트웨이, MCP 중계와 `pi.events` 연동은 아직 구현하지 않았습니다. 전체 설계는 [docs/DESIGN.md](docs/DESIGN.md)에 있습니다.
+> **상태: P2까지 구현했습니다.** 공유 브로커, 헤드리스 pi 호스트, 도구 게이트웨이, MCP 중계, pi 세션 기록과 `pi.events` 연동을 사용할 수 있습니다. pi-team 연동은 후속 단계입니다. 전체 설계는 [docs/DESIGN.md](docs/DESIGN.md)에 있습니다.
 
 ## 맡는 일
 
@@ -18,7 +18,7 @@
 
 ## 모델 provider가 아니라 하위 에이전트입니다
 
-이 확장은 `agy`를 pi의 모델 provider로 감싸지 않습니다(`registerProvider`를 쓰지 않습니다). `agy`는 자기 에이전트 루프를 그대로 실행하는 하위 에이전트로 동작하고, pi는 그 에이전트에게 작업을 맡기고 결과를 받습니다.
+이 확장은 `agy`를 pi 모델 provider로 등록하지 않습니다. 헤드리스 호스트는 네트워크를 쓰지 않고 오류를 반환하는 로컬 모델만 등록합니다. `agy`는 자기 에이전트 루프를 그대로 실행하는 하위 에이전트로 동작하고, pi는 그 에이전트에게 작업을 맡기고 결과를 받습니다.
 
 - `agy` 하네스를 수정하거나 우회하지 않습니다. 사용자가 설치하고 로그인한 공식 `agy` 실행 파일을 지원되는 인터페이스(`agy acp`)로 실행합니다.
 - Antigravity의 OAuth 토큰이나 자격 증명을 읽거나 직접 쓰지 않습니다. 인증은 `agy`가 스스로 처리합니다.
@@ -39,6 +39,10 @@
 - 브로커를 실행하려면 Node.js 22.19 이상, Linux, `flock`이 필요합니다.
 - 실제 에이전트를 실행하려면 공식 Antigravity CLI(`agy`)를 설치하고 `agy`에서 로그인해야 합니다. 가짜 에이전트로 시험할 때는 필요하지 않습니다.
 
+## 설치
+
+`pi install git:github.com/zerodice0/pi-acp-bridge`로 설치하거나, 체크아웃한 로컬 경로를 `pi install`에 넘깁니다. 호스트는 `hello` 응답의 `hostCommand`로 실행합니다. 이 명령은 실행 중인 pi 설치본의 라이브러리를 사용하므로 확장 폴더에 pi를 따로 설치하지 않아도 됩니다.
+
 ## 개발과 시험
 
 ```sh
@@ -47,9 +51,9 @@ npm run typecheck
 npm test
 ```
 
-시험은 임시 HOME과 브로커 폴더에서 가짜 에이전트를 실행합니다. 실제 `agy`에 프롬프트를 보내거나 실제 계정의 할당량을 조회하지 않습니다.
+설치 경로까지 시험하려면 `npm run test:installed -- /path/to/pi`를 실행합니다. 시험은 임시 HOME과 브로커 폴더에서 가짜 에이전트를 실행합니다. 실제 `agy`에 프롬프트를 보내거나 실제 계정의 할당량을 조회하지 않습니다.
 
-`src/broker-client.ts`는 호스트가 세션을 열고 제어하며 알림과 승인 요청을 받는 내부 API입니다. `src/run.ts`는 이 API 위에서 run의 상태와 큐를 관리하고, 세션 소유 정보를 run 폴더에 기록합니다. 이 모듈은 다른 pi 확장에 공개하는 계약이 아닙니다. 현재 pi에 설치할 확장 진입점은 없습니다.
+`src/broker-client.ts`는 호스트가 세션을 열고 제어하며 알림과 승인 요청을 받는 내부 API입니다. `src/run.ts`는 이 API 위에서 run의 상태와 큐를 관리하고, 세션 소유 정보를 run 폴더에 기록합니다. 이 모듈은 다른 pi 확장에 공개하는 계약이 아닙니다. [pi 세션 예시](test/fixtures/acp-session.example.jsonl)는 가짜 에이전트의 실행 기록에서 경로, ID, 시각을 고정한 파일이며 `SessionManager`로 열 수 있습니다.
 
 ## 라이선스
 

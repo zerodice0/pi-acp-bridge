@@ -14,6 +14,7 @@ if (command === '--version') {
 if (command === 'usage') {
   if (process.argv[3] !== '--json') process.exit(1);
   journal('quota');
+  if (existsSync(join(cwd, 'hang-quota'))) await new Promise(() => { setInterval(() => {}, 1000); });
   console.log(JSON.stringify({ command: { data: { groups: [] } } }));
   process.exit(0);
 }
@@ -104,7 +105,7 @@ function openSession(id, method, params) {
       child.once('exit', () => children.delete(child));
       journal('mcp-start', { child: child.pid, sessionId });
     }
-    const bridge = server.args?.[0]?.endsWith('/mcp-relay.ts') ? relay(server, params.cwd, sessionId) : undefined;
+    const bridge = server.args?.[0]?.endsWith('/launch.mjs') && server.args[1] === 'relay' ? relay(server, params.cwd, sessionId) : undefined;
     return { ...server, name, bridge };
   });
   sessions.set(sessionId, { id: sessionId, cwd: params.cwd, servers, turn: new Map(), retries: 0, mode: 'default' });
@@ -181,7 +182,9 @@ function prompt(id, session, text) {
     const path = join(session.cwd, 'fixture-edit.txt');
     writeFileSync(path, 'fixture edit');
     update(session.id, { sessionUpdate: 'tool_call', toolCallId: 'edit-call', kind: 'edit', name: 'edit_file', title: 'Edit fixture',
-      status: 'completed', locations: [{ path }], rawInput: { Path: path } });
+      status: 'in_progress', locations: [{ path }], rawInput: { Path: path } });
+    update(session.id, { sessionUpdate: 'tool_call_update', toolCallId: 'edit-call', rawOutput: 'edit progress' });
+    update(session.id, { sessionUpdate: 'tool_call_update', toolCallId: 'edit-call', status: 'completed' });
   }
   if (text === 'crash' || text === 'crash-then-fail') {
     say(session.id, 'partial');

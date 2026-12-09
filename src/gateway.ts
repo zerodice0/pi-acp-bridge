@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -8,26 +8,74 @@ import { fileURLToPath } from 'node:url';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, JsonObject } from '@earendil-works/pi-ai';
 import type { AgentSession, ExtensionAPI, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { privateDirectory } from './processes.ts';
+import { missing, privateDirectory, processInfo } from './processes.ts';
 import { JsonLines, object, rpcId, text } from './protocol.ts';
 import type { Data, McpServer, RpcId } from './protocol.ts';
 import { assistant } from './transcript.ts';
+
+const socketRoot = () => join(homedir(), '.cache', 'pi-acp-bridge', 's');
+const ownerFile = 'host.json';
+const legacyGraceMs = 30_000;
+
+function unreachable(path: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const socket = createConnection(path);
+    const settle = (dead: boolean) => { socket.destroy(); resolve(dead); };
+    socket.once('connect', () => settle(false));
+    socket.once('error', error => settle(['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')));
+    socket.setTimeout(200, () => settle(false));
+  });
+}
+
+export async function sweepGatewaySockets(): Promise<void> {
+  const root = socketRoot();
+  if (Buffer.byteLength(join(root, 'aaaaaa', 'gw.sock')) > 107) return;
+  try {
+    const stat = lstatSync(root);
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.()) return;
+    await Promise.all(readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^[a-z\d]{6}$/i.test(entry.name)).map(async entry => {
+      try {
+        const dir = join(root, entry.name);
+        const before = lstatSync(dir);
+        if (!before.isDirectory() || before.uid !== process.getuid?.()) return;
+        const file = join(dir, ownerFile);
+        const marker = lstatSync(file, { throwIfNoEntry: false });
+        if (marker) {
+          if (!marker.isFile() || marker.uid !== before.uid) return;
+          const { pid, start } = object(JSON.parse(readFileSync(file, 'utf8')));
+          if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1 || typeof start !== 'string' || !/^[a-f\d-]+:\d+$/i.test(start)) return;
+          // A host may be PID 1 or in process group 1; its start identity is sufficient here.
+          if (processInfo(pid)?.start === start) return;
+        } else {
+          // Older releases had no identity marker. Do not touch a fresh directory or a live listener.
+          if (Date.now() - before.mtimeMs < legacyGraceMs) return;
+        }
+        const path = join(dir, 'gw.sock');
+        const socket = lstatSync(path, { throwIfNoEntry: false });
+        if (socket && (!socket.isSocket() || !await unreachable(path))) return;
+        if (!marker && lstatSync(file, { throwIfNoEntry: false })) return;
+        const current = lstatSync(dir);
+        if (current.ino === before.ino && current.dev === before.dev) rmSync(dir, { recursive: true, force: true });
+      } catch { /* An ambiguous or concurrently removed directory does not block startup. */ }
+    }));
+  } catch (error) { if (!missing(error)) console.error('Could not clean stale ACP gateway directories'); }
+}
 
 const builtins = new Set(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'powershell']);
 export interface GatewayUpdate extends Data {
   type: 'tool'; callId: string; source: 'gateway'; piTool: string; title: string; status: string; output?: string;
 }
 
-export function selectTools(pi: ExtensionAPI, names: string[]): { tools: Map<string, ToolInfo>; skipped: string[] } {
+export function selectTools(pi: ExtensionAPI, names: string[]): { tools: Map<string, ToolInfo>; skipped: { name: string; reason: string }[] } {
   const registered = new Map(pi.getAllTools().map(tool => [tool.name, tool]));
   const active = new Set(pi.getActiveTools());
   const tools = new Map<string, ToolInfo>();
-  const skipped: string[] = [];
+  const skipped: { name: string; reason: string }[] = [];
   for (const name of new Set(names)) {
     const tool = registered.get(name);
     const reason = builtins.has(name) ? 'built-in tool' : !tool ? 'not registered' : tool.reachesTools ? 'calls other tools' :
       tool.exposure === 'model-only' || tool.exposure === 'hidden' ? tool.exposure : !active.has(name) ? 'inactive' : undefined;
-    if (reason) skipped.push(`${name}: ${reason}`);
+    if (reason) skipped.push({ name, reason });
     else if (tool) tools.set(name, tool);
   }
   return { tools, skipped };
@@ -52,14 +100,19 @@ export class Gateway {
     this.tools = tools;
     this.onUpdate = onUpdate;
     this.scrub = scrub;
-    const root = join(homedir(), '.cache', 'pi-acp-bridge', 's');
+    const root = socketRoot();
     if (Buffer.byteLength(join(root, 'aaaaaa', 'gw.sock')) > 107) throw new Error('Gateway socket path exceeds the Linux Unix socket limit');
     privateDirectory(root);
     this.dir = mkdtempSync(join(root, '/'));
+    try {
+      const owner = processInfo(process.pid);
+      if (!owner) throw new Error('Cannot identify the ACP host process');
+      writeFileSync(join(this.dir, ownerFile), JSON.stringify({ pid: owner.pid, start: owner.start }), { mode: 0o600 });
+    } catch (error) { rmSync(this.dir, { recursive: true, force: true }); throw error; }
     this.path = join(this.dir, 'gw.sock');
     this.descriptor = {
       name: `pi_bridge_${randomBytes(8).toString('hex')}`, command: process.execPath,
-      args: [fileURLToPath(new URL('./mcp-relay.ts', import.meta.url))], env: [
+      args: [fileURLToPath(new URL('./launch.mjs', import.meta.url)), 'relay'], env: [
         { name: 'PI_ACP_BRIDGE_SOCKET', value: this.path }, { name: 'PI_ACP_BRIDGE_TOKEN', value: this.token },
       ],
     };

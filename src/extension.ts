@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getPackageDir } from '@earendil-works/pi-coding-agent';
 import type { AgentSession, ExtensionAPI, SessionManager } from '@earendil-works/pi-coding-agent';
 import { assertWritable } from './approval.ts';
 import type { ApprovalPolicy } from './approval.ts';
@@ -23,7 +24,7 @@ export const HELLO = 'pi-acp-bridge:hello:v1';
 export const START = 'pi-acp-bridge:run:start:v1';
 export const CONTROL = 'pi-acp-bridge:run:control:v1';
 export const UPDATE = 'pi-acp-bridge:run:update:v1';
-const hostPath = fileURLToPath(new URL('./host.ts', import.meta.url));
+const hostPath = fileURLToPath(new URL('./launch.mjs', import.meta.url));
 const { version: bridgeVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
 const osReason = 'Unsupported OS: pi-acp-bridge requires Linux';
 const agentPath = () => join(homedir(), '.local', 'bin', 'agy');
@@ -31,7 +32,7 @@ const versionError = { error: 'version', supported: [PROTOCOL] };
 const errors = (error: unknown) => error instanceof Error ? error.message : 'ACP bridge operation failed';
 const statuses = () => BrokerClient.statuses();
 
-export interface HostBinding { session: AgentSession; manager: SessionManager; cwd: string }
+export interface HostBinding { session: AgentSession; manager: SessionManager; cwd: string; fatalError?: string }
 function stringList(value: unknown, label: string): string[] {
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw new Error(`Invalid ${label}`);
   return [...value];
@@ -65,6 +66,7 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
   let display = '';
   let resultPrefix = '';
   const titles = new Map<string, string>();
+  const toolStatuses = new Map<string, string>();
   const scrub = (value: string) => (run?.log ?? log)?.scrubText(value) ?? value;
   const update = (value: Data, at = Date.now()) => pi.events.emit(UPDATE, { version: PROTOCOL, runId, at, ...value });
   const finalMessage = () => {
@@ -114,9 +116,13 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
             const id = text(delta.toolCallId) ?? '';
             const title = text(delta.title) ?? titles.get(id) ?? id;
             titles.set(id, title);
+            const receivedStatus = text(delta.status);
+            const status = receivedStatus && ['pending', 'in_progress', 'completed', 'failed'].includes(receivedStatus) ?
+              receivedStatus : toolStatuses.get(id) ?? 'pending';
+            toolStatuses.set(id, status);
             const output = toolOutput(delta);
             publish({ type: 'tool', callId: scrub(id), source: 'agent', title: scrub(title), kind: text(delta.kind),
-              status: ['pending', 'in_progress', 'completed', 'failed'].includes(String(delta.status)) ? delta.status : 'pending',
+              status,
               locations: Array.isArray(delta.locations) ? delta.locations.flatMap(value => {
                 const path = text(object(value).path);
                 return path === undefined ? [] : [scrub(path)];
@@ -168,7 +174,7 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
         }
       } catch { /* Availability is independent of the optional cached model catalog. */ }
     }
-    data.reply = { version: PROTOCOL, bridgeVersion, agents: [agent], hostCommand: [process.execPath, hostPath] };
+    data.reply = { version: PROTOCOL, bridgeVersion, agents: [agent], hostCommand: [process.execPath, hostPath, 'host', getPackageDir()] };
   });
 
   pi.events.on(START, value => {
@@ -196,7 +202,7 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
       gateway = nextGateway;
       runId = id;
       requestedModel = config.model;
-      data.reply = { accepted: true, mcpServer: nextGateway.descriptor.name };
+      data.reply = { accepted: true, mcpServer: nextGateway.descriptor.name, ...(skipped.length ? { excludedTools: skipped } : {}) };
       queueMicrotask(() => { void (async () => {
         try {
           if (isEnded || cancelledBy) return;
@@ -205,8 +211,8 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
           log.protect({ mcpServers: [nextGateway.descriptor] });
           atomicJson(logDir, 'gateway.json', { path: nextGateway.path });
           for (const reason of skipped) {
-            log.write('gateway-tool-skipped', { reason });
-            console.error(`ACP bridge skipped ${reason}`);
+            log.write('gateway-tool-skipped', reason);
+            console.error(`ACP bridge skipped ${reason.name}: ${reason.reason}`);
           }
           for (const tool of tools.values()) log.write('gateway-tool-exposed', { name: tool.name, annotations: tool.annotations });
           let resume: Ownership | undefined;
@@ -271,7 +277,12 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     }
   });
   pi.on('session_shutdown', async () => {
-    if (runId) await stopRun('stop');
+    if (!runId) return;
+    const fatalError = host?.()?.fatalError;
+    if (fatalError !== undefined) {
+      finish('error', fatalError);
+      await run?.stop();
+    } else await stopRun('stop');
   });
   pi.registerCommand('acp-bridge', {
     description: 'Show ACP bridge status or stop its shared broker',
