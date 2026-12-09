@@ -12,6 +12,14 @@ export default function fixture(pi) {
   pi.registerTool(tool('model_only_fixture', { exposure: 'model-only' }));
   pi.registerTool(tool('nested_fixture', { reachesTools: true }));
   pi.registerTool(tool('inactive_fixture', { defaultActive: false }));
+  pi.registerTool(tool('write_fixture', {
+    parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } },
+      required: ['path', 'content'], additionalProperties: false },
+    execute: async (_id, { path, content }) => {
+      writeFileSync(path, content);
+      return { content: [{ type: 'text', text: 'Written' }], details: {} };
+    },
+  }));
   pi.registerTool(tool('long_fixture', { execute: async (_id, _params, signal) => {
     emit({ kind: 'tool-running' });
     if (!signal?.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
