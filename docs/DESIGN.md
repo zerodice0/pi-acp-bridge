@@ -244,7 +244,7 @@
 starting ──session/new 성공──▶ idle ──prompt──▶ running ──request_permission·질문──▶ awaiting_answer
    │                            ▲                │  ▲                                   │
    │                            │                │  └──────────── 답 보냄 ──────────────┘
-   │                            └── 첫 prompt 응답(end_turn, cancelled, …) ◀──────────┘
+   │                            └── 보낸 prompt 모두 응답(end_turn, cancelled, …) ◀───┘
    └── 어느 상태에서든 agy·브로커 종료 ──▶ reconnecting ──resume 성공──▶ idle(중단 알림 follow-up을 보냄)
                                               └── 두 번 연속 실패 ──▶ ended(failed)
 ```
@@ -255,10 +255,10 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 2. **steer**(실행 중 지시): `starting`이면 대기열에 넣고, 첫 prompt를 보낸 뒤 처리합니다. `running`이면 같은 세션에 `session/prompt`를 보냅니다. `awaiting_answer`이면 대기열에 넣고, 승인·질문에 답한 직후 순서대로 보냅니다. 승인은 정책으로 바로 답하므로 대기는 보통 짧습니다.
 3. `-32603`(승인·질문 대기)으로 거부되면 대기열 맨 앞에 다시 넣고, 다음 답 뒤에 보냅니다. 같은 steer는 세 번까지만 다시 보내고, 그래도 거부되면 follow-up으로 돌립니다. 다시 보낼 steer가 남아 있는데 턴이 끝나면, 그 steer도 follow-up으로 돌립니다.
 4. **턴 종료 판정:** steer를 보내면 첫 prompt가 곧바로 `end_turn`으로 응답하고, 턴은 steer prompt 아래에서 이어집니다(3.1절 P0 실측). 그래서 턴의 끝은 **보낸 prompt가 모두 응답했을 때**로 판정합니다. usage는 prompt 응답마다 기록하고 모두 더합니다(실측에서 두 응답의 usage는 서로 달랐고, 뒤 응답은 앞 응답 뒤의 사용량으로 보였습니다). 여러 steer가 겹칠 때도 같은 규칙인지는 미확인이므로, 구현 시험에서 가짜 에이전트로 순서를 바꿔 가며 확인합니다.
-5. 승인 대기가 아닌데 실행 중 `session/prompt`가 steer로 동작하지 않는 것으로 드러나면(미확인), steer를 모두 follow-up으로 처리합니다.
+5. 승인 대기가 아닐 때 실행 중 `session/prompt`가 steer로 동작하는 것은 P0에서 확인했습니다. 이후 `agy` 버전에서 steer가 거부되면 steer를 모두 follow-up으로 처리합니다.
 6. **follow-up**(턴이 끝난 뒤 지시): 대기열에 두었다가 턴이 끝난 뒤 새 prompt로 보냅니다. 여러 개면 한 prompt로 합치지 않고 차례로 보냅니다.
 7. **interrupt**: 답하지 않은 승인 요청이 있으면 먼저 `{"outcome":{"outcome":"cancelled"}}`로 답하고, `session/cancel` 알림을 보냅니다. prompt 응답이 `cancelled`로 오면 run을 `paused`로 끝냅니다. 남은 steer와 follow-up은 버리고 그 사실을 기록합니다.
-8. **stop**: interrupt와 같게 취소한 뒤 `session/close`를 보내고 호스트가 끝납니다. 공유 `agy` 프로세스는 끝내지 않습니다. `session/close`가 그 세션의 MCP 중계를 끝내는지는 미확인이고, 끝내지 않더라도 게이트웨이 소켓이 사라지면 중계는 끝납니다.
+8. **stop**: interrupt와 같게 취소한 뒤 `session/close`를 보내고 호스트가 끝납니다. 공유 `agy` 프로세스는 끝내지 않습니다. `session/close`는 그 세션의 MCP 중계를 끝내지 않으므로(3.4절), 호스트가 게이트웨이 소켓을 닫아 중계를 끝냅니다.
 9. **agy·브로커 비정상 종료:** 세션 ID를 기록해 두었으므로, 호스트는 브로커에 다시 연결하고(필요하면 브로커를 자동으로 다시 띄움) `session/resume`으로 세션을 잇습니다. 끊긴 턴은 끝난 것으로 보고, 사실을 알리는 follow-up(「이전 턴이 중단됐으니 이어서 진행하라」)을 한 번 보냅니다. 두 번 연속 실패하면 run을 `failed`로 끝내고, 마지막까지 받은 메시지와 세션 ID를 남깁니다.
 10. **resume**(pi-team `member_resume`): 새 호스트가 브로커를 통해 기록해 둔 세션 ID로 `session/resume`을 보낸 뒤 새 prompt를 보냅니다. `resume`이 실패하면 `session/load`로 다시 시도합니다. 둘 다 실패하면 새 세션에서 이전 결과(`result.md`)를 붙여 다시 시작하고, 그 사실을 결과에 적습니다.
 
