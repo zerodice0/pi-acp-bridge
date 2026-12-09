@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -48,9 +48,9 @@ const permissionOptions = [
   { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
   { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
 ];
-const permission = (session, finish, mcp = false, name = 'example') => {
+const permission = (session, finish, mcp = false, name = 'example', args = {}) => {
   const callId = `tool-${agentId + 1}`;
-  const toolCall = mcp ? { kind: 'other', rawInput: { ServerName: session.servers[0]?.name, ToolName: name, Arguments: {} } } :
+  const toolCall = mcp ? { kind: 'other', rawInput: { ServerName: session.servers[0]?.name, ToolName: name, Arguments: args } } :
     { kind: 'execute', rawInput: { CommandLine: 'example-command' } };
   session.awaiting = true;
   sendRequest('session/request_permission', session.id, { toolCall: { toolCallId: callId, ...toolCall }, options: permissionOptions }, result => {
@@ -155,14 +155,17 @@ function prompt(id, session, text) {
     const [_, tool, action] = text.split(':');
     const bridge = session.servers[0]?.bridge;
     if (!bridge) return reject(id, -32603, 'Missing bridge');
+    const file = join(cwd, 'gateway-arguments.json');
+    const byTool = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+    const args = Object.hasOwn(byTool, tool) ? byTool[tool] : {};
     const run = () => {
-      const call = bridge.request('tools/call', { name: tool, arguments: {} }, result => {
+      const call = bridge.request('tools/call', { name: tool, arguments: args }, result => {
         journal('relay-result', { result });
         final();
       });
       if (action === 'cancel') delay(400, () => bridge.send('notifications/cancelled', { requestId: call }));
     };
-    if (action === 'approval') permission(session, run, true, tool);
+    if (action === 'approval') permission(session, run, true, tool, args);
     else run();
     return;
   }

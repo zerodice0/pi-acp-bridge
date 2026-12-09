@@ -164,6 +164,49 @@ test('gateway enforces the filtered list at both ACP approval and MCP calls, and
   }
 });
 
+async function gatewayWrite(t: TestContext, args: Data, exposeTools = ['write_fixture']) {
+  const env = setup(t);
+  const path = 'fixture-written.txt';
+  mkdirSync(env.brokerDir, { recursive: true });
+  writeFileSync(join(env.brokerDir, 'gateway-arguments.json'), JSON.stringify({ write_fixture: { path, ...args } }));
+  const host = launch(t, env);
+  await host.ready();
+  host.run({ prompt: 'gateway:write_fixture:direct', policy: { exposeTools } });
+  await host.done();
+  const updates = host.updates();
+  assert.equal(updates.find(row => row.type === 'end')?.stopReason, 'end_turn');
+  const reply = rows(join(env.brokerDir, 'fake.jsonl')).find(row => row.event === 'relay-result')?.result;
+  assert.ok(reply, 'the fake agy received a gateway response');
+  const status = updates.filter(row => row.type === 'tool' && row.source === 'gateway').map(row => [row.piTool, row.status]);
+  return { path: join(env.cwd, path), reply, status, updates };
+}
+
+test('gateway runs an exposed tool with valid arguments and writes the file', async t => {
+  const content = 'Fixture content: first line\nSecond line\n';
+  const { path, reply, status, updates } = await gatewayWrite(t, { content });
+  assert.deepEqual(reply.result, { content: [{ type: 'text', text: 'Written' }], isError: false });
+  assert.equal(readFileSync(path, 'utf8'), content);
+  assert.deepEqual(status, [['write_fixture', 'in_progress'], ['write_fixture', 'completed']]);
+  assert.ok(!updates.some(row => row.type === 'permission'));
+});
+
+test('gateway rejects a registered tool that was not exposed', async t => {
+  const { path, reply, status } = await gatewayWrite(t, { content: 'Must not be written' }, ['example']);
+  assert.deepEqual(reply.error, { code: -32602, message: 'Tool is not exposed' });
+  assert.deepEqual(status, []);
+  assert.equal(existsSync(path), false);
+});
+
+test('gateway reports invalid arguments for an exposed tool without writing a file', async t => {
+  const { path, reply, status } = await gatewayWrite(t, {});
+  assert.equal(reply.error, undefined);
+  assert.equal(reply.result.isError, true);
+  assert.match(reply.result.content[0].text, /Validation failed for tool "write_fixture"/);
+  assert.match(reply.result.content[0].text, /content/);
+  assert.deepEqual(status, [['write_fixture', 'in_progress'], ['write_fixture', 'failed']]);
+  assert.equal(existsSync(path), false);
+});
+
 for (const action of ['interrupt', 'stop', 'cancel', 'shutdown']) test(`gateway cancels an active tool on ${action}`, async t => {
   const env = setup(t);
   const host = launch(t, env);
