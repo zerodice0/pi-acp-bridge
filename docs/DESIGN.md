@@ -434,11 +434,13 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 { version: 1, reply?: {
     version: 1,
     bridgeVersion: string,                 // 패키지 버전
-    agents: { id: "agy"; available: boolean; agentVersion?: string; reason?: string }[],
+    agents: { id: "agy"; available: boolean; agentVersion?: string; reason?: string;
+              models?: { id: string; efforts: string[] }[]; modelsAt?: string }[],
     hostCommand: string[],                 // 헤드리스 호스트 실행 명령(node와 스크립트 경로)
 } }
 ```
 
+- `models`는 공유 브로커가 마지막으로 연 세션의 ACP 설정 항목(`model`, `thought_level`)에서 읽어 `broker.json`에 저장해 둔 목록이고, `modelsAt`은 그 시각입니다. `hello`는 동기로 답해야 하므로 새로 조회하지 않으며, 아직 세션을 연 적이 없으면 비어 있습니다. 목록은 계정과 플랜에 따라 다릅니다.
 - `available`은 지원하는 OS인지, `agy` 실행 파일이 있는지, `agy --version`이 성공하는지로만 판단합니다. 로그인 여부는 run 시작 때 드러납니다.
 - 보내는 시점: 확장을 불러오는 순서는 정해져 있지 않으므로, 확장 로드 중에는 보내지 않습니다. pi-team은 `session_start` 처리가 끝난 뒤 처음 역할 목록을 만들거나 `agy` 역할을 실행할 때 보내고, 결과를 세션 동안 기억합니다. `/reload` 뒤에는 다시 보냅니다.
 
@@ -467,8 +469,8 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
   cwd: string,                   // 호스트 --cwd와 같아야 합니다
   prompt: string,                // brief
   systemPromptAppend?: string,
-  model?: string,                // 예: agy 모델 ID
-  effort?: "low" | "medium" | "high" | "xhigh",
+  model?: string,                // ACP 설정 항목 model의 값. 예: "gemini-4-hydrogen"
+  effort?: "low" | "medium" | "high" | "xhigh",  // ACP 설정 항목 thought_level의 값
   policy: {
     readOnly?: false,            // 첫 버전은 false만 받습니다. true면 거절(4.4절)
     exposeTools: string[],       // 노출할 pi 도구
@@ -481,6 +483,7 @@ starting ──session/new 성공──▶ idle ──prompt──▶ running �
 }
 ```
 
+- **모델과 추론 강도:** `agy models`는 `gemini-4-hydrogen-low`처럼 강도를 접미사로 붙여 보여 주지만, ACP에서는 `model`(`gemini-4-hydrogen`)과 `thought_level`(`low`)이 따로 있는 설정 항목입니다. 브리지는 `session/new` 뒤 `session/set_config_option`으로 둘을 따로 적용합니다. 호출자는 둘을 따로 넘기는 것이 기본이고, 접미사가 붙은 ID(`<모델>-<강도>`)를 `model`로 넘기면 브리지가 나눕니다. 이때 `effort`도 넘겼는데 값이 다르면 거절합니다. 값이 세션의 설정 항목 목록에 없으면 run을 `end(error)`로 끝내고 `error`에 쓸 수 있는 값을 적습니다. 둘 다 없으면 `agy` 기본값을 그대로 씁니다.
 - `run.start`는 호스트마다 한 번만 받습니다. 대화 기록은 호스트의 `--session` 파일에 씁니다.
 - `reply.mcpServer`는 이 run의 게이트웨이 MCP 서버 이름(`pi_bridge_<난수>`)입니다. 첫 `await` 전에 정해 돌려주므로, 호출자는 시스템 프롬프트에서 도구를 「MCP 서버 `<이름>`의 `team_send`」처럼 안내할 수 있습니다. `agy`가 모델에게 MCP 도구 이름을 어떤 꼴로 보여 주는지는 P3에서 확인합니다.
 - `resume.previousLogDir`: 이전 run의 `logDir`. 브리지는 그 폴더의 `acp-session.json`(세션 ID와 소유 비밀값)을 읽어 새 `logDir`로 옮긴 뒤 `session/resume`, 실패하면 `session/load`, 둘 다 실패하면 새 세션을 엽니다. 어느 것이 됐는지는 `session` 업데이트의 `opened`로 알립니다.
