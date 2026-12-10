@@ -25,7 +25,12 @@ function setup(t: TestContext, install = true) {
   const exe = join(home, '.local', 'bin', 'agy');
   for (const path of [work, join(agent, 'extensions'), join(work, '.pi', 'extensions'), dirname(exe)]) mkdirSync(path, { recursive: true });
   const cwd = realpathSync(work);
-  if (install) symlinkSync(fake, exe);
+  if (install) {
+    symlinkSync(fake, exe);
+    const tokenDir = join(home, '.gemini', 'antigravity-cli');
+    mkdirSync(tokenDir, { recursive: true });
+    writeFileSync(join(tokenDir, 'antigravity-oauth-token'), '');
+  }
   for (const path of [join(agent, 'extensions'), join(cwd, '.pi', 'extensions')]) {
     writeFileSync(join(path, 'not-loaded.mjs'), 'throw new Error("An unrequested extension was loaded");\n');
   }
