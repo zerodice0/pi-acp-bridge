@@ -47,7 +47,7 @@ function setup(t: TestContext) {
   return { ...env, home, exe, dir, token, createToken, emit, versionCalls, state: () => readJson<BrokerStatus>(join(dir, 'broker.json')) };
 }
 
-test('hello uses a matching cached executable version without executing agy', t => {
+test('hello uses a matching broker version or probes once per executable identity', t => {
   const env = setup(t);
   env.createToken();
   const emit = env.emit();
@@ -62,20 +62,60 @@ test('hello uses a matching cached executable version without executing agy', t 
 
   // The target is the same real file, but the broker was configured with a different path.
   atomicJson(env.dir, 'broker.json', { ...status, executableIdentity: executableFile(fake).identity });
-  assert.deepEqual(hello(), { id: 'agy', available: true });
+  assert.deepEqual(hello(), { id: 'agy', available: true, agentVersion: '1.0.0' });
+  assert.equal(hello().agentVersion, '1.0.0');
+  assert.equal(env.versionCalls(), 1);
 
   atomicJson(env.dir, 'broker.json', status);
   unlinkSync(env.exe);
   copyFileSync(fake, env.exe);
   chmodSync(env.exe, 0o700);
-  assert.deepEqual(hello(), { id: 'agy', available: true });
+  assert.equal(hello().agentVersion, '1.0.0');
+  assert.equal(env.emit()(HELLO).agents[0].agentVersion, '1.0.0');
+  assert.equal(env.versionCalls(), 2);
 
   unlinkSync(env.exe);
   assert.deepEqual(hello(), { id: 'agy', available: false, reason: 'agy executable not found' });
-  assert.equal(env.versionCalls(), 0);
+  assert.equal(env.versionCalls(), 2);
 });
 
-const signedOut = { id: 'agy', available: false, reason: 'agy is not signed in; run agy and sign in' };
+const signedIn = { id: 'agy', available: true, agentVersion: '1.0.0' };
+const signedOut = { ...signedIn, available: false, reason: 'agy is not signed in; run agy and sign in' };
+const linuxLoginRequired = process.platform === 'linux' ? signedOut : signedIn;
+
+test('hello retries a timed-out version probe before applying the login check', t => {
+  const env = setup(t);
+  const emit = env.emit();
+  const hang = join(env.home, 'hang-version');
+  writeFileSync(hang, '');
+  const { identity } = executableFile(env.exe);
+  assert.deepEqual(emit(HELLO).agents[0], { id: 'agy', available: false, reason: 'agy --version failed' });
+  assert.equal(env.versionCalls(), 1);
+
+  unlinkSync(hang);
+  assert.deepEqual(executableFile(env.exe).identity, identity);
+  assert.deepEqual(emit(HELLO).agents[0], linuxLoginRequired);
+  env.createToken();
+  assert.deepEqual(emit(HELLO).agents[0], signedIn);
+  assert.equal(env.versionCalls(), 2);
+});
+
+test('hello reuses a version probe ENOENT until the executable identity changes', t => {
+  const env = setup(t);
+  env.createToken();
+  const emit = env.emit();
+  const interpreter = join(env.home, 'fixture-node');
+  const script = `#!${interpreter}\nconsole.log('3.4.5');\n`;
+  unlinkSync(env.exe);
+  writeFileSync(env.exe, script, { mode: 0o700 });
+  const notFound = { id: 'agy', available: false, reason: 'agy executable not found' };
+  assert.deepEqual(emit(HELLO).agents[0], notFound);
+
+  symlinkSync(process.execPath, interpreter);
+  assert.deepEqual(emit(HELLO).agents[0], notFound);
+  writeFileSync(env.exe, `${script}\n`);
+  assert.deepEqual(emit(HELLO).agents[0], { id: 'agy', available: true, agentVersion: '3.4.5' });
+});
 
 test('Linux hello checks token presence and fails open on filesystem errors', { skip: process.platform !== 'linux' }, t => {
   const env = setup(t);
@@ -83,26 +123,23 @@ test('Linux hello checks token presence and fails open on filesystem errors', { 
   const hello = () => emit(HELLO).agents[0];
   assert.deepEqual(hello(), signedOut);
   env.createToken();
-  assert.deepEqual(hello(), { id: 'agy', available: true });
+  assert.deepEqual(hello(), signedIn);
 
   unlinkSync(env.token);
   mkdirSync(env.dir, { recursive: true });
   writeFileSync(join(env.dir, 'broker.json'), 'not JSON');
-  assert.equal(hello().available, true);
-  unlinkSync(join(env.dir, 'broker.json'));
+  assert.deepEqual(hello(), signedOut);
   symlinkSync(env.token, env.token); // statSync throws ELOOP, not ENOENT.
-  assert.equal(hello().available, true);
-  assert.equal(env.versionCalls(), 0);
+  assert.deepEqual(hello(), signedIn);
+  assert.equal(env.versionCalls(), 1);
 });
 
-test('macOS uses recorded ACP results and ignores the Linux token path', t => {
-  const env = setup(t);
+test('macOS skips the login check even when the Linux token is absent and ACP required authentication', t => {
+  setup(t);
   assert.equal(agyNeedsSignIn(undefined, 'darwin'), false);
-  const failure = { status: 'required', at: Date.now() - 1000 } as const;
-  env.createToken();
-  assert.equal(agyNeedsSignIn(failure, 'linux'), false);
-  assert.equal(agyNeedsSignIn(failure, 'darwin'), true);
-  assert.equal(agyNeedsSignIn({ ...failure, status: 'signed-in' }, 'darwin'), false);
+  const failure = { status: 'required', at: Date.now() } as const;
+  assert.equal(agyNeedsSignIn(failure, 'linux'), true);
+  assert.equal(agyNeedsSignIn(failure, 'darwin'), false);
 });
 
 test('hello follows auth failures and later ACP success across broker restarts', async t => {
@@ -131,13 +168,13 @@ test('hello follows auth failures and later ACP success across broker restarts',
     await assert.rejects(open(first), { code: -32000, message: 'Authentication required' });
     assert.equal(signIn()?.status, 'required');
     assert.ok(signIn()!.at > 1000);
-    assert.deepEqual(hello(), signedOut);
+    assert.deepEqual(hello(), linuxLoginRequired);
   } finally { await stop(first); }
 
   const second = await connect();
   try {
     assert.equal(signIn()?.status, 'required');
-    assert.deepEqual(hello(), signedOut);
+    assert.deepEqual(hello(), linuxLoginRequired);
     if (process.platform === 'linux') {
       const newer = signIn()!.at / 1000 + 1;
       utimesSync(env.token, newer, newer);
@@ -153,7 +190,7 @@ test('hello follows auth failures and later ACP success across broker restarts',
   assert.doesNotMatch(readFileSync(join(env.dir, 'fake.jsonl'), 'utf8'), /session\/prompt|"event":"quota"/);
 });
 
-test('hello hides agy after initialize reports an authentication error', async t => {
+test('hello considers initialize authentication errors only on Linux', async t => {
   const env = setup(t);
   env.createToken();
   utimesSync(env.token, 1, 1);
@@ -162,7 +199,7 @@ test('hello hides agy after initialize reports an authentication error', async t
     writeFileSync(join(env.dir, 'fail-initialize-auth'), '');
     await assert.rejects(broker.open('auth-initialize', { cwd: env.home, mcpServers: [] }), { code: -32000, message: 'Authentication required' });
     assert.equal(env.state()?.agySignIn?.status, 'required');
-    assert.deepEqual(env.emit()(HELLO).agents[0], signedOut);
+    assert.deepEqual(env.emit()(HELLO).agents[0], linuxLoginRequired);
   } finally { await broker.stopBroker().finally(() => broker.disconnect()); }
 });
 

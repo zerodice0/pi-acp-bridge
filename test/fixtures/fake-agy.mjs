@@ -11,6 +11,7 @@ const command = process.argv[2];
 if (command === '--version') {
   const versionJournal = join(homedir(), 'fake-agy-versions.jsonl');
   if (existsSync(versionJournal)) appendFileSync(versionJournal, JSON.stringify({ event: 'version', pid: process.pid }) + '\n');
+  if (existsSync(join(homedir(), 'hang-version'))) await new Promise(resolve => setTimeout(resolve, 5_000));
   console.log(existsSync(join(cwd, 'new-version')) ? '2.0.0' : '1.0.0');
   process.exit(0);
 }

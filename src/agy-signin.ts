@@ -18,7 +18,7 @@ export function isAgySignInError(error: unknown): boolean {
 }
 
 export function agyNeedsSignIn(observation?: AgySignIn, platform = process.platform): boolean {
-  if (platform !== 'linux') return platform === 'darwin' && observation?.status === 'required';
+  if (platform !== 'linux') return false;
   try {
     const token = statSync(join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
     return token.isFile() && observation?.status === 'required' && token.mtimeMs <= observation.at;
