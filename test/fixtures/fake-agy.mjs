@@ -94,7 +94,10 @@ function relay(server, work, sessionId) {
   request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } }, result => {
     journal('relay-initialize', { result });
     send('notifications/initialized', {});
-    request('tools/list', {}, result => journal('relay-list', { names: result.result?.tools.map(tool => tool.name) }));
+    request('tools/list', {}, result => {
+      const tools = result.result?.tools;
+      journal('relay-list', { names: tools?.map(tool => tool.name), tools });
+    });
   });
   return { request, send };
 }

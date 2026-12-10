@@ -10,14 +10,15 @@ export default function fixture(pi) {
   pi.registerTool(tool('example'));
   pi.registerTool(tool('hidden_fixture', { exposure: 'hidden' }));
   pi.registerTool(tool('model_only_fixture', { exposure: 'model-only' }));
-  pi.registerTool(tool('nested_fixture', { reachesTools: true }));
+  pi.registerTool(tool('nested_fixture', { reachesTools: () => 'all' }));
   pi.registerTool(tool('inactive_fixture', { defaultActive: false }));
   pi.registerTool(tool('write_fixture', {
     parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } },
       required: ['path', 'content'], additionalProperties: false },
+    outputSchema: { type: 'object', properties: { written: { type: 'boolean' } }, required: ['written'] },
     execute: async (_id, { path, content }) => {
       writeFileSync(path, content);
-      return { content: [{ type: 'text', text: 'Written' }], details: {} };
+      return { content: [{ type: 'text', text: 'Written' }], details: {}, structuredContent: { written: true } };
     },
   }));
   pi.registerTool(tool('long_fixture', { execute: async (_id, _params, signal) => {

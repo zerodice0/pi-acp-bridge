@@ -7,6 +7,7 @@ import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, S
 import bridge from './extension.ts';
 import type { HostBinding } from './extension.ts';
 import { sweepGatewaySockets } from './gateway.ts';
+import { requirePiFunctions } from './pi-capabilities.ts';
 import { checkNativeSupport } from './processes.ts';
 import { assistant, LOCAL_MODEL, PROVIDER } from './transcript.ts';
 
@@ -46,25 +47,37 @@ async function main() {
   for (const path of extensions) await access(await realpath(path), constants.R_OK);
   const agentDir = getAgentDir();
   const settings = SettingsManager.inMemory();
+  requirePiFunctions(settings, 'SettingsManager', 'setCompactionEnabled');
   settings.setCompactionEnabled(false);
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
+  requirePiFunctions(runtime, 'ModelRuntime', 'registerProvider');
   runtime.registerProvider(PROVIDER, { baseUrl: localModel.baseUrl, apiKey: 'unused-local-model', api: PROVIDER,
     models: [localModel], streamSimple: localError });
   let binding: HostBinding | undefined;
   const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: settings, noExtensions: true, noSkills: true,
     noThemes: true, noPromptTemplates: true, noContextFiles: true, additionalExtensionPaths: extensions,
     extensionFactories: [{ name: 'pi-acp-bridge', factory: pi => {
+      requirePiFunctions(pi, 'ExtensionAPI', 'on', 'registerCommand', 'getActiveTools', 'getAllTools');
+      requirePiFunctions(pi.events, 'ExtensionAPI.events', 'on', 'emit');
       pi.on('input', () => ({ action: 'handled' }));
       bridge(pi, () => binding);
     } }] });
+  requirePiFunctions(loader, 'DefaultResourceLoader', 'reload', 'getExtensions');
   await loader.reload();
   const failures = loader.getExtensions().errors;
   if (failures.length) throw new Error(`Cannot load host extensions: ${failures.map(item => item.error).join('; ')}`);
   const folder = dirname(sessionFile);
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const manager = SessionManager.open(sessionFile, folder, cwd);
+  requirePiFunctions(manager, 'SessionManager', 'appendMessage', 'appendModelChange');
   const { session } = await createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: localModel, thinkingLevel: 'off',
     scopedModels: [{ model: localModel }], sessionManager: manager, settingsManager: settings, resourceLoader: loader });
+  requirePiFunctions(session, 'AgentSession', 'bindExtensions', 'dispose', 'sendCustomMessage', 'getActiveToolNames');
+  requirePiFunctions(session.extensionRunner, 'ExtensionRunner', 'emit');
+  requirePiFunctions(session.agent, 'Agent', 'prompt', 'continue', 'beforeToolCall', 'afterToolCall');
+  if (!Array.isArray(session.agent.state?.tools) || !Array.isArray(session.agent.state?.messages)) {
+    throw new Error('Incompatible pi: Agent.state must provide tools and messages arrays');
+  }
   // Even if an extension selects another model, this agent cannot send a provider request.
   session.agent.streamFunction = localError;
   const sendCustomMessage = session.sendCustomMessage.bind(session);

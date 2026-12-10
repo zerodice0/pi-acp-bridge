@@ -35,14 +35,14 @@
 
 ## 요구 사항
 
-- pi 1.8.x (설계와 실측 기준 버전입니다. 다른 버전은 아직 확인하지 않았습니다)
+- 브리지에 필요한 API를 제공하는 Node.js용 pi 안정 버전(`>=1.8.0 <2.0.0`)이 필요합니다. pi 1.8.0과 1.9.0에서 가짜 에이전트로 확인했습니다.
 - Node.js 22.19 이상과 Linux 또는 macOS가 필요합니다. 브로커는 Koffi를 통해 운영체제의 파일 잠금을 사용합니다. 별도의 `flock` 명령은 필요하지 않습니다.
 - 실제 에이전트를 실행하려면 공식 Antigravity CLI(`agy`)를 설치하고 `agy`에서 로그인해야 합니다. 가짜 에이전트로 시험할 때는 필요하지 않습니다.
 - `hello`는 현재 실행 파일과 일치하는 버전 기록을 재사용하며, 재사용할 수 없으면 `agy --version`을 실행합니다. 버전 확인 뒤 Linux에서만 OAuth 토큰 파일의 존재 여부와 수정 시각, 브로커가 기록한 마지막 ACP 결과로 로그인 여부를 판단합니다. 파일이 없으면 마지막 ACP 결과가 세션 열기 성공일 때만 로그인한 것으로 봅니다. 인증 실패 기록이 있으면 그 뒤 토큰 파일이 갱신되거나 세션 열기가 성공해야 제한이 풀립니다. 브로커 기록을 읽지 못해도 파일은 확인합니다. API 키 등 OAuth가 아닌 방식은 토큰 파일을 만들지 않을 수 있으므로, 이전 ACP 성공 기록이 없으면 인증했더라도 역할이 숨겨질 수 있습니다. macOS에서는 `hello`가 로그인 여부를 판단하지 않고, 인증 오류는 run을 시작할 때 드러납니다. 브리지는 자격 증명 파일을 열거나 읽지 않으며 키체인도 조회하지 않습니다. 자세한 판정 순서는 [설계 문서](docs/DESIGN.md#52-pi-acp-bridgehellov1)를 참고하세요.
 
 ## 설치
 
-`pi install git:github.com/zerodice0/pi-acp-bridge`로 설치합니다. pi 1.8.0은 `pi install <로컬 경로>`를 실행할 때 경로만 등록하고 npm 의존성은 설치하지 않습니다. 로컬 체크아웃을 사용하려면 그 폴더에서 `npm ci --omit=dev --legacy-peer-deps`로 런타임 의존성을 설치한 뒤(선택 의존성을 생략하지 마세요), 폴더 경로를 `pi install`에 넘깁니다. 호스트는 `hello` 응답의 `hostCommand`로 실행하며, 실행 중인 pi 설치본의 라이브러리를 쓰므로 확장 폴더에 pi를 따로 설치하지 않습니다.
+`pi install git:github.com/zerodice0/pi-acp-bridge`로 설치합니다. pi 1.8.0과 1.9.0은 `pi install <로컬 경로>`를 실행할 때 경로만 등록하고 npm 의존성은 설치하지 않습니다. 로컬 체크아웃을 사용하려면 그 폴더에서 `npm ci --omit=dev --legacy-peer-deps`로 런타임 의존성을 설치한 뒤(선택 의존성을 생략하지 마세요), 폴더 경로를 `pi install`에 넘깁니다. 호스트는 `hello` 응답의 `hostCommand`로 실행하며, 실행 중인 pi 설치본의 라이브러리를 쓰므로 확장 폴더에 pi를 따로 설치하지 않습니다.
 
 브로커와 도구 게이트웨이는 사용자 홈의 `~/.cache/pi-acp-bridge` 아래에 유닉스 소켓을 만들며, 네트워크 포트를 열지 않습니다. 전체 소켓 경로가 UTF-8 기준으로 Linux에서 107바이트, macOS에서 103바이트를 넘으면 실행을 거절합니다. 운영체제의 경로 필드에서 마지막 1바이트는 종료 문자에 쓰입니다.
 
@@ -52,9 +52,10 @@
 npm ci
 npm run typecheck
 npm test
+npm run test:installed
 ```
 
-설치 경로까지 시험하려면 `npm run test:installed -- /path/to/pi`를 실행합니다. 시험은 임시 HOME과 브로커 폴더에서 가짜 에이전트를 실행합니다. 실제 `agy`에 프롬프트를 보내거나 실제 계정의 할당량을 조회하지 않습니다.
+기본 개발 의존성은 pi 1.9.0입니다. 다른 설치본의 CLI만 시험하려면 `npm run test:installed -- /path/to/pi`를 실행합니다. 해당 설치본의 타입과 전체 테스트도 확인하려면 `npm run test:compat -- "$HOME/.pi/agent/install/releases/1.8.0"`처럼 `node_modules`가 들어 있는 릴리스 폴더를 넘깁니다. 이 명령은 임시 복사본에서 실행하며 저장소의 개발 의존성은 바꾸지 않습니다. 시험은 임시 HOME과 브로커 폴더에서 가짜 에이전트를 실행합니다. 실제 `agy`에 프롬프트를 보내거나 실제 계정의 할당량을 조회하지 않습니다.
 
 `src/broker-client.ts`는 호스트가 세션을 열고 제어하며 알림과 승인 요청을 받는 내부 API입니다. `src/run.ts`는 이 API 위에서 run의 상태와 큐를 관리하고, 세션 소유 정보를 run 폴더에 기록합니다. 이 모듈은 다른 pi 확장에 공개하는 계약이 아닙니다. [pi 세션 예시](test/fixtures/acp-session.example.jsonl)는 가짜 에이전트의 실행 기록에서 경로, ID, 시각을 고정한 파일이며 `SessionManager`로 열 수 있습니다.
 

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { getPackageDir, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -180,15 +180,21 @@ async function gatewayWrite(t: TestContext, args: Data, exposeTools = ['write_fi
   await host.done();
   const updates = host.updates();
   assert.equal(updates.find(row => row.type === 'end')?.stopReason, 'end_turn');
-  const reply = rows(join(env.brokerDir, 'fake.jsonl')).find(row => row.event === 'relay-result')?.result;
+  const journal = rows(join(env.brokerDir, 'fake.jsonl'));
+  const reply = journal.find(row => row.event === 'relay-result')?.result;
   assert.ok(reply, 'the fake agy received a gateway response');
+  const tools = journal.find(row => row.event === 'relay-list')?.tools;
   const status = updates.filter(row => row.type === 'tool' && row.source === 'gateway').map(row => [row.piTool, row.status]);
-  return { path: join(env.cwd, path), reply, status, updates };
+  return { path: join(env.cwd, path), reply, status, updates, tools };
 }
 
 test('gateway runs an exposed tool with valid arguments and writes the file', async t => {
   const content = 'Fixture content: first line\nSecond line\n';
-  const { path, reply, status, updates } = await gatewayWrite(t, { content });
+  const { path, reply, status, updates, tools } = await gatewayWrite(t, { content });
+  assert.deepEqual(tools, [{ name: 'write_fixture', description: 'write_fixture', inputSchema: {
+    type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } },
+    required: ['path', 'content'], additionalProperties: false,
+  } }]);
   assert.deepEqual(reply.result, { content: [{ type: 'text', text: 'Written' }], isError: false });
   assert.equal(readFileSync(path, 'utf8'), content);
   assert.deepEqual(status, [['write_fixture', 'in_progress'], ['write_fixture', 'completed']]);
@@ -209,6 +215,35 @@ test('gateway reports invalid arguments for an exposed tool without writing a fi
   assert.match(reply.result.content[0].text, /Validation failed for tool "write_fixture"/);
   assert.match(reply.result.content[0].text, /content/);
   assert.deepEqual(status, [['write_fixture', 'in_progress'], ['write_fixture', 'failed']]);
+  assert.equal(existsSync(path), false);
+});
+
+test('gateway excludes active built-in codemode and respects pi tool_call permission hooks', async t => {
+  const env = setup(t);
+  const ext = join(env.dir, 'codemode.mjs');
+  writeFileSync(ext, `import { createCodemodeExtension } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-coding-agent'))};
+    export default pi => {
+      createCodemodeExtension({ mode: 'only', models: false })(pi);
+      pi.on('session_start', () => {
+        pi.setActiveTools([...pi.getActiveTools(), 'codemode']);
+        if (!pi.getActiveTools().includes('codemode')) throw Error('Codemode did not activate');
+      });
+      pi.on('tool_call', event => event.toolName === 'write_fixture' ? { block: true, reason: 'Fixture policy denied' } : undefined);
+    };`);
+  mkdirSync(env.brokerDir, { recursive: true });
+  const path = join(env.cwd, 'must-not-be-written.txt');
+  writeFileSync(join(env.brokerDir, 'gateway-arguments.json'), JSON.stringify({ write_fixture: { path, content: 'fixture' } }));
+  const host = launch(t, env, { extensions: [ext] });
+  await host.ready();
+  host.run({ prompt: 'gateway:write_fixture:direct', policy: { exposeTools: ['codemode', 'write_fixture'] } });
+  await host.done();
+  assert.doesNotMatch(host.stderr(), /Codemode did not activate/);
+  assert.deepEqual(host.all().find(row => row.kind === 'reply').reply.excludedTools, [{ name: 'codemode', reason: 'calls other tools' }]);
+  const journal = rows(join(env.brokerDir, 'fake.jsonl'));
+  assert.deepEqual(journal.find(row => row.event === 'relay-list').names, ['write_fixture']);
+  const { result } = journal.find(row => row.event === 'relay-result').result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Fixture policy denied/);
   assert.equal(existsSync(path), false);
 });
 
@@ -304,43 +339,94 @@ test('the checked-in session example is readable by pi', () => {
   assert.deepEqual(graph.flatMap(entry => entry.type === 'message' ? [entry.message.role] : []), ['user', 'assistant', 'toolResult', 'assistant']);
 });
 
-test('hello withholds the host command for missing, unsupported or standalone pi installations', async t => {
+function piManifest(dir: string, version: string, name = '@earendil-works/pi-coding-agent') {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version, exports: './index.mjs' }));
+  return realpathSync(dir);
+}
+
+test('hello checks the pi version range and live capabilities without changing its reply', async t => {
   const env = setup(t);
-  const incompatible = join(env.dir, 'unsupported');
-  mkdirSync(incompatible);
-  writeFileSync(join(incompatible, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.9.0' }));
+  const manifests = (...versions: string[]) => versions.map(version => piManifest(join(env.dir, version), version));
+  const unsupported = manifests('1.7.9', '2.0.0', '1.10.0-rc.1', '1.9.0+.');
+  const supported = manifests('1.9.1', '1.42.3+fixture');
   const host = launch(t, env);
   await host.ready();
   host.send({ helloProbe: { directory: join(env.dir, 'removed') } });
   host.send({ helloProbe: { directory: env.dir } });
-  host.send({ helloProbe: { directory: incompatible } });
+  for (const directory of unsupported) host.send({ helloProbe: { directory } });
   host.send({ helloProbe: { bun: true } });
   host.send({ helloProbe: { nodeExecutable: env.dir } });
+  for (const directory of supported) host.send({ helloProbe: { directory } });
   host.event('hello');
   host.send({ shutdown: true });
   await host.done();
   const replies = host.all().filter(row => row.kind === 'reply').map(row => row.reply);
   const reasons = [/installation .* unavailable.*restart pi/, /installation .* unavailable.*restart pi/,
-    /Unsupported pi version 1\.9\.0: expected 1\.8\.x/, /Unsupported pi distribution.*standalone executable/,
-    /Node\.js executable .* unavailable.*restart pi/];
-  assert.equal(replies.length, reasons.length + 1);
+    /Unsupported pi version 1\.7\.9: expected .* >=1\.8\.0 and <2\.0\.0/, /Unsupported pi version 2\.0\.0/,
+    /Unsupported pi version 1\.10\.0-rc\.1/, /package\.json does not identify a valid pi release/,
+    /Unsupported pi distribution.*standalone executable/, /Node\.js executable .* unavailable.*restart pi/];
+  assert.equal(replies.length, reasons.length + 3);
   for (const [index, reason] of reasons.entries()) {
+    assert.equal(replies[index].version, 1);
     assert.equal(replies[index].agents[0].available, false);
     assert.match(replies[index].agents[0].reason, reason);
     assert.deepEqual(replies[index].hostCommand, []);
   }
-  assert.equal(replies.at(-1).agents[0].available, true);
-  assert.deepEqual(replies.at(-1).hostCommand, hostCommand);
+  for (const [index, dir] of [...supported, hostCommand[3]].entries()) {
+    assert.equal(replies[reasons.length + index].agents[0].available, true);
+    assert.deepEqual(replies[reasons.length + index].hostCommand, [...hostCommand.slice(0, 3), dir]);
+  }
 });
 
-test('host launcher reports pi preflight errors before caller extensions can emit run events', t => {
+test('hello reports a missing pi export synchronously instead of offering a host command', t => {
+  const env = setup(t);
+  const piDir = piManifest(join(env.dir, 'pi'), '1.9.1');
+  const missingCore = join(env.dir, 'pi-agent-core.mjs');
+  writeFileSync(missingCore, 'export {};');
+  const bridgeUrl = new URL('../src/extension.ts', import.meta.url).href;
+  const sourceRoot = new URL('./', bridgeUrl).href;
+  const probe = `import { EventEmitter } from 'node:events';
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === '@earendil-works/pi-agent-core' && context.parentURL?.startsWith(${JSON.stringify(sourceRoot)})) {
+        return next(${JSON.stringify(pathToFileURL(missingCore).href)}, context);
+      }
+      return next(specifier, context);
+    } });
+    const { default: bridge, HELLO } = await import(${JSON.stringify(bridgeUrl)});
+    const events = new EventEmitter();
+    bridge({ events, on() {}, registerCommand() {}, getAllTools: () => [], getActiveTools: () => [] });
+    const request = { version: 1 };
+    events.emit(HELLO, request);
+    console.log(JSON.stringify(request.reply));`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', probe], { encoding: 'utf8', timeout: 3_000,
+    env: { PATH: process.env.PATH, HOME: env.home, PI_PACKAGE_DIR: piDir } });
+  assert.equal(result.status, 0, result.stderr);
+  const { version, agents, hostCommand } = JSON.parse(result.stdout);
+  assert.equal(version, 1);
+  assert.deepEqual(agents, [{ id: 'agy', available: false, reason: 'Incompatible pi: missing @earendil-works/pi-agent-core.runToolCall()' }]);
+  assert.deepEqual(hostCommand, []);
+  assert.equal(existsSync(join(env.home, 'fake-agy-versions.jsonl')), false);
+});
+
+test('host launcher reports unsupported versions and missing pi exports or methods before loading extensions', t => {
   const env = temporary(t);
-  writeFileSync(join(env.dir, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.9.0' }));
+  const unsupported = ['1.7.9', '2.0.0'].map(version => piManifest(join(env.dir, version), version));
+  const scope = join(env.dir, 'node_modules', '@earendil-works');
+  const compatible = piManifest(join(scope, 'pi-coding-agent'), '1.9.1');
+  const ai = piManifest(join(scope, 'pi-ai'), '1.9.1', '@earendil-works/pi-ai');
+  const core = piManifest(join(scope, 'pi-agent-core'), '1.9.1', '@earendil-works/pi-agent-core');
+  const functions = `export function getPackageDir() {} export function getAgentDir() {} export function createAgentSession() {}
+    export class DefaultResourceLoader {} export class ModelRuntime { static create() {} } export class SessionManager { static open() {} }`;
+  const entry = join(compatible, 'index.mjs');
+  writeFileSync(entry, `${functions} export class SettingsManager { static inMemory = false; }`);
+  writeFileSync(join(ai, 'index.mjs'), 'export function createAssistantMessageEventStream() {} export class InMemoryCredentialStore {}');
+  writeFileSync(join(core, 'index.mjs'), 'export {};');
   const extension = join(env.dir, 'sentinel.mjs');
   writeFileSync(extension, "throw Error('Caller extension ran');\n");
   const launchArgs = hostCommand.slice(1, -1);
-  for (const [dir, reason] of [[env.dir, /Unsupported pi version 1\.9\.0: expected 1\.8\.x/],
-    [join(env.dir, 'removed'), /installation .* unavailable.*restart pi/]] as const) {
+  const reject = (dir: string, reason: RegExp) => {
     const result = spawnSync(process.execPath, [...launchArgs, dir, '-e', extension, '--cwd', env.dir,
       '--session', join(env.dir, 'session.jsonl')], { encoding: 'utf8', timeout: 3_000 });
     assert.equal(result.status, 1);
@@ -348,7 +434,13 @@ test('host launcher reports pi preflight errors before caller extensions can emi
     assert.match(result.stderr, reason);
     assert.doesNotMatch(result.stderr, /Caller extension ran|ExperimentalWarning/);
     assert.equal(result.stdout, '');
-  }
+  };
+  reject(unsupported[0], /Unsupported pi version 1\.7\.9/);
+  reject(unsupported[1], /Unsupported pi version 2\.0\.0/);
+  reject(join(env.dir, 'removed'), /installation .* unavailable.*restart pi/);
+  reject(compatible, /Incompatible pi: missing SettingsManager\.inMemory\(\)/);
+  writeFileSync(entry, `${functions} export class SettingsManager { static inMemory() {} }`);
+  reject(compatible, /Incompatible pi: missing @earendil-works\/pi-agent-core\.runToolCall\(\)/);
 });
 
 test('launcher suppresses only the type stripping warning for host, broker and relay', () => {

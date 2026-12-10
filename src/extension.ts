@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getPackageDir } from '@earendil-works/pi-coding-agent';
+import * as codingAgent from '@earendil-works/pi-coding-agent';
 import type { AgentSession, ExtensionAPI, SessionManager } from '@earendil-works/pi-coding-agent';
 import { agentPath, executableFile, sameExecutable } from './agy-executable.ts';
 import type { ExecutableIdentity } from './agy-executable.ts';
@@ -16,6 +16,7 @@ import { EventLog } from './event-log.ts';
 import { Gateway, selectTools } from './gateway.ts';
 import { configOption, EFFORTS, normalizeModel } from './models.ts';
 import type { Effort } from './models.ts';
+import { requirePiExports, requirePiFunctions } from './pi-capabilities.ts';
 import { piHostInstallation } from './pi-installation.ts';
 import { atomicJson, checkNativeSupport, privateDirectory, readJson, supportedOS, unsupportedOS } from './processes.ts';
 import { list, object, PROTOCOL, text } from './protocol.ts';
@@ -196,7 +197,10 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
     else {
       try {
         checkNativeSupport();
-        hostCommand = [process.execPath, hostPath, 'host', piHostInstallation(getPackageDir)];
+        const dir = piHostInstallation(codingAgent.getPackageDir);
+        requirePiExports();
+        requirePiFunctions(pi, 'ExtensionAPI', 'getActiveTools', 'getAllTools');
+        hostCommand = [process.execPath, hostPath, 'host', dir];
       }
       catch (error) { agent.reason = errors(error); }
       let cached: BrokerStatus | undefined;

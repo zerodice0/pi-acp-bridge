@@ -37,7 +37,7 @@ function setup(t: TestContext) {
   const versionCalls = () => readFileSync(versions, 'utf8').split('\n').filter(Boolean).length;
   const emit = () => {
     const events = new EventEmitter();
-    bridge({ events, on() {}, registerCommand() {} } as unknown as ExtensionAPI);
+    bridge({ events, on() {}, registerCommand() {}, getActiveTools: () => [], getAllTools: () => [] } as unknown as ExtensionAPI);
     return (event: string, version = 1) => {
       const request: { version: number; reply?: any } = { version };
       events.emit(event, request);

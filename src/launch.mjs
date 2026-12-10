@@ -41,6 +41,8 @@ try {
     const { piHostInstallation } = await import('./pi-installation.ts');
     const dir = piHostInstallation(() => args.shift());
     piParent = pathToFileURL(join(dir, 'package.json')).href;
+    const { requirePiExports } = await import('./pi-capabilities.ts');
+    requirePiExports();
   }
   const entry = new URL(entries[kind], import.meta.url);
   process.argv = [process.execPath, fileURLToPath(entry), ...args];

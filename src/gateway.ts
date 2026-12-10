@@ -5,9 +5,10 @@ import type { Server, Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runToolCall } from '@earendil-works/pi-agent-core';
+import * as agentCore from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, JsonObject } from '@earendil-works/pi-ai';
 import type { AgentSession, ExtensionAPI, ToolInfo } from '@earendil-works/pi-coding-agent';
+import { requirePiFunctions } from './pi-capabilities.ts';
 import { checkSocketPath, missing, privateDirectory, processInfo, socketPathLimit, validStart } from './processes.ts';
 import { JsonLines, object, rpcId, text } from './protocol.ts';
 import type { Data, McpServer, RpcId } from './protocol.ts';
@@ -201,7 +202,9 @@ export class Gateway {
     this.onUpdate({ ...base, status: 'in_progress' });
     try {
       const agent = this.session.agent;
-      const outcome = await runToolCall(call, {
+      // Never fall back to a tool execution path without pi's permission hooks.
+      requirePiFunctions(agent, 'Agent', 'beforeToolCall', 'afterToolCall');
+      const outcome = await agentCore.runToolCall(call, {
         tools: agent.state.tools, context: { messages: agent.state.messages, tools: agent.state.tools }, assistantMessage: message, signal,
         beforeToolCall: agent.beforeToolCall, afterToolCall: agent.afterToolCall,
       });

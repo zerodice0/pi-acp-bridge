@@ -9,9 +9,8 @@ import { groupMembers, processesUnder, readJson, sameProcess, signal, stopStaleG
 
 import { testTemp } from './test-temp.mjs';
 
-assert.ok(process.argv[2], 'Usage: npm run test:installed -- /path/to/pi');
-const pi = resolve(process.argv[2]);
 const root = fileURLToPath(new URL('..', import.meta.url));
+const pi = process.argv[2] ? resolve(process.argv[2]) : join(root, 'node_modules', '.bin', 'pi');
 const tmp = testTemp('pabi-', 'home', '.cache', 'pi-acp-bridge', 'broker-v1', 'broker.sock');
 const agentDir = join(realpathSync(tmp), 'agent');
 const pkgDir = join(agentDir, 'npm', 'node_modules', 'pi-acp-bridge');
@@ -24,7 +23,8 @@ const events = join(cwd, 'events.jsonl');
 const helloPath = join(cwd, 'hello.json');
 const session = join(logDir, 'session.jsonl');
 const fixture = name => join(root, 'test', 'fixtures', name);
-const env = { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, FIXTURE_EVENTS: events, BRIDGE_HELLO_PATH: helloPath };
+const env = { PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: agentDir, FIXTURE_EVENTS: events, BRIDGE_HELLO_PATH: helloPath,
+  NODE_OPTIONS: `--require ${JSON.stringify(fixture('no-network.cjs'))}` };
 const children = new Map();
 function start(bin, args, childEnv = env) {
   const child = spawn(bin, args, { cwd, env: childEnv, stdio: 'pipe' });
@@ -128,6 +128,7 @@ try {
   await until(() => rows(journal).some(row => row.event === 'relay-exit'), 'installed relay exit');
   assert.equal(existsSync(readJson(join(logDir, 'gateway.json')).path), false);
   assert.ok(existsSync(session));
+  assert.ok(!rows(events).some(row => row.kind === 'pi-turn' || row.kind === 'network-attempt'));
   console.log('Installed pi package: hello, host, broker, MCP relay, fake ACP run and session close succeeded');
 } finally {
   try {
