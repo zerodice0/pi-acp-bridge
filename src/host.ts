@@ -74,6 +74,8 @@ async function main() {
     scopedModels: [{ model: localModel }], sessionManager: manager, settingsManager: settings, resourceLoader: loader });
   requirePiFunctions(session, 'AgentSession', 'bindExtensions', 'dispose', 'sendCustomMessage', 'getActiveToolNames');
   requirePiFunctions(session.extensionRunner, 'ExtensionRunner', 'emit');
+  // prompt and continue are replaced below, not called. Requiring them fails closed if pi renames its
+  // agent entry points, because a renamed entry point would no longer be made inert.
   requirePiFunctions(session.agent, 'Agent', 'prompt', 'continue', 'beforeToolCall', 'afterToolCall');
   if (!Array.isArray(session.agent.state?.tools) || !Array.isArray(session.agent.state?.messages)) {
     throw new Error('Incompatible pi: Agent.state must provide tools and messages arrays');

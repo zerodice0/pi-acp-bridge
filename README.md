@@ -55,7 +55,7 @@ npm test
 npm run test:installed
 ```
 
-기본 개발 의존성은 pi 1.9.0입니다. 다른 설치본의 CLI만 시험하려면 `npm run test:installed -- /path/to/pi`를 실행합니다. 해당 설치본의 타입과 전체 테스트도 확인하려면 `npm run test:compat -- "$HOME/.pi/agent/install/releases/1.8.0"`처럼 `node_modules`가 들어 있는 릴리스 폴더를 넘깁니다. 이 명령은 임시 복사본에서 실행하며 저장소의 개발 의존성은 바꾸지 않습니다. 시험은 임시 HOME과 브로커 폴더에서 가짜 에이전트를 실행합니다. 실제 `agy`에 프롬프트를 보내거나 실제 계정의 할당량을 조회하지 않습니다.
+기본 개발 의존성은 pi 1.9.0입니다. 다른 설치본의 CLI만 시험하려면 `npm run test:installed -- /path/to/pi`를 실행합니다. 해당 설치본의 타입과 전체 테스트도 확인하려면 `node_modules`가 들어 있는 폴더를 넘깁니다. 관리형 pi의 `~/.pi/agent/install/releases/<버전>` 폴더는 pi가 업데이트될 때 지워지므로, 예전 버전은 `npm install --prefix /tmp/pi-1.8.0 @earendil-works/pi-coding-agent@1.8.0 @earendil-works/pi-ai@1.8.0 @earendil-works/pi-agent-core@1.8.0`으로 받은 뒤 `npm run test:compat -- /tmp/pi-1.8.0`처럼 실행합니다. 이 명령은 임시 복사본에서 실행하며 저장소의 개발 의존성은 바꾸지 않습니다. 시험은 임시 HOME과 브로커 폴더에서 가짜 에이전트를 실행합니다. 실제 `agy`에 프롬프트를 보내거나 실제 계정의 할당량을 조회하지 않습니다.
 
 `src/broker-client.ts`는 호스트가 세션을 열고 제어하며 알림과 승인 요청을 받는 내부 API입니다. `src/run.ts`는 이 API 위에서 run의 상태와 큐를 관리하고, 세션 소유 정보를 run 폴더에 기록합니다. 이 모듈은 다른 pi 확장에 공개하는 계약이 아닙니다. [pi 세션 예시](test/fixtures/acp-session.example.jsonl)는 가짜 에이전트의 실행 기록에서 경로, ID, 시각을 고정한 파일이며 `SessionManager`로 열 수 있습니다.
 
