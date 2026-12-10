@@ -11,7 +11,6 @@ const command = process.argv[2];
 if (command === '--version') {
   const versionJournal = join(homedir(), 'fake-agy-versions.jsonl');
   if (existsSync(versionJournal)) appendFileSync(versionJournal, JSON.stringify({ event: 'version', pid: process.pid }) + '\n');
-  if (existsSync(join(homedir(), 'hang-version'))) await new Promise(resolve => setTimeout(resolve, 5_000));
   console.log(existsSync(join(cwd, 'new-version')) ? '2.0.0' : '1.0.0');
   process.exit(0);
 }
@@ -214,12 +213,17 @@ createInterface({ input: process.stdin }).on('line', line => {
   journal('incoming', { method, sessionId: params?.sessionId, prompt: params?.prompt?.[0]?.text, mode: params?.modeId, meta: params?._meta,
     configId: params?.configId, value: params?.value });
   if (method === 'initialize') {
+    if (existsSync(join(cwd, 'fail-initialize-auth'))) return reject(id, -32000, 'Authentication required');
     if (params.clientCapabilities?.elicitation?.form === undefined) return reject(id, -32602, 'Missing forms capability');
     return response(id, { protocolVersion: 1, agentInfo: { name: 'fixture', version: existsSync(join(cwd, 'new-version')) ? '2.0.0' : '1.0.0' },
       agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} },
         _meta: { antigravity: { systemPrompt: { append: true } } } } });
   }
-  if (['session/new', 'session/load', 'session/resume'].includes(method)) return openSession(id, method, params);
+  if (['session/new', 'session/load', 'session/resume'].includes(method)) {
+    if (existsSync(join(cwd, 'require-sign-in'))) return reject(id, -32000, 'Authentication required');
+    if (existsSync(join(cwd, 'fail-open'))) return reject(id, -32000, 'Fixture rejected open');
+    return openSession(id, method, params);
+  }
   const session = sessions.get(params.sessionId);
   if (!session) return id === undefined ? undefined : reject(id, -32020, 'Session is closed');
   if (method === 'session/prompt') return prompt(id, session, params.prompt[0].text);

@@ -1,12 +1,10 @@
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getPackageDir } from '@earendil-works/pi-coding-agent';
 import type { AgentSession, ExtensionAPI, SessionManager } from '@earendil-works/pi-coding-agent';
 import { agentPath, executableFile, sameExecutable } from './agy-executable.ts';
-import type { ExecutableIdentity } from './agy-executable.ts';
+import { agyNeedsSignIn, readAgySignIn } from './agy-signin.ts';
 import { assertWritable } from './approval.ts';
 import type { ApprovalPolicy } from './approval.ts';
 import { BrokerClient, brokerDirectory, hasRunningBroker } from './broker-client.ts';
@@ -36,26 +34,16 @@ const errors = (error: unknown) => error instanceof Error ? error.message : 'ACP
 const statuses = () => BrokerClient.statuses();
 
 type Availability = { available: boolean; agentVersion?: string; reason?: string };
-let localVersion: { identity: ExecutableIdentity; result: Availability } | undefined;
-function agentAvailability(cached?: BrokerStatus): Availability {
-  const command = agentPath();
-  const { identity, missing } = executableFile(command);
+function agentAvailability(cached?: BrokerStatus, canCheckSignIn = true): Availability {
+  const { identity, missing } = executableFile(agentPath());
   if (missing) return { available: false, reason: 'agy executable not found' };
+  if (canCheckSignIn && agyNeedsSignIn(readAgySignIn(cached?.agySignIn))) {
+    return { available: false, reason: 'agy is not signed in; run agy and sign in' };
+  }
   if (typeof cached?.executableVersion === 'string' && sameExecutable(identity, cached.executableIdentity)) {
     return { available: true, agentVersion: cached.executableVersion };
   }
-  if (localVersion && sameExecutable(identity, localVersion.identity)) return localVersion.result;
-  const check = spawnSync(command, ['--version'], { encoding: 'utf8', timeout: 2_000, maxBuffer: 16_384,
-    env: { PATH: process.env.PATH, HOME: homedir() } });
-  const notFound = (check.error as NodeJS.ErrnoException)?.code === 'ENOENT';
-  const result: Availability = { available: check.status === 0 && !check.error };
-  if (result.available) {
-    const found = check.stdout?.match(/\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
-    if (found) result.agentVersion = found[1];
-  } else result.reason = notFound ? 'agy executable not found' : 'agy --version failed';
-  localVersion = (result.available || notFound) && identity && sameExecutable(identity, executableFile(command).identity) ?
-    { identity, result } : undefined;
-  return result;
+  return { available: true };
 }
 
 export interface HostBinding { session: AgentSession; manager: SessionManager; cwd: string; fatalError?: string }
@@ -192,19 +180,20 @@ export default function bridge(pi: ExtensionAPI, host?: () => HostBinding | unde
       }
       catch (error) { agent.reason = errors(error); }
       let cached: BrokerStatus | undefined;
+      let canCheckSignIn = true;
       try {
         const state = readJson<BrokerStatus>(join(brokerDirectory(), 'broker.json'));
-        if (state?.protocol === PROTOCOL) {
-          cached = state;
-          if (Array.isArray(state.models)) {
-            agent.models = state.models;
-            agent.modelsAt = state.modelsAt;
-          }
-          const quota = publicQuota(state.quota, state.quotaError);
-          if (quota) agent.quota = quota;
-        }
-      } catch { /* Availability is independent of optional cached data. */ }
-      if (hostCommand.length) Object.assign(agent, agentAvailability(cached));
+        if (state?.protocol === PROTOCOL) cached = state;
+      } catch { canCheckSignIn = false; }
+      if (Array.isArray(cached?.models)) {
+        agent.models = cached.models;
+        agent.modelsAt = cached.modelsAt;
+      }
+      try {
+        const quota = publicQuota(cached?.quota, cached?.quotaError);
+        if (quota) agent.quota = quota;
+      } catch { /* Ignore malformed optional quota data. */ }
+      if (hostCommand.length) Object.assign(agent, agentAvailability(cached, canCheckSignIn));
     }
     data.reply = { version: PROTOCOL, bridgeVersion, agents: [agent], hostCommand };
   });

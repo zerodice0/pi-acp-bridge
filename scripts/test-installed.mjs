@@ -57,6 +57,9 @@ try {
   for (const dir of [pkgDir, exeDir, cwd]) mkdirSync(dir, { recursive: true });
   for (const name of ['package.json', 'package-lock.json', 'src']) cpSync(join(root, name), join(pkgDir, name), { recursive: true });
   symlinkSync(fixture('fake-agy.mjs'), join(exeDir, 'agy'));
+  const tokenDir = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(tokenDir, { recursive: true });
+  writeFileSync(join(tokenDir, 'antigravity-oauth-token'), '');
   const installed = spawnSync(pi, ['install', pkgDir], { cwd, env, encoding: 'utf8', timeout: 15_000 });
   assert.equal(installed.status, 0, installed.stderr || String(installed.error ?? ''));
   assert.match(readFileSync(join(agentDir, 'settings.json'), 'utf8'), /pi-acp-bridge/);

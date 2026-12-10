@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { agentPath, executableFile } from '../src/agy-executable.ts';
+import { agyNeedsSignIn } from '../src/agy-signin.ts';
 import type { BrokerStatus } from '../src/broker.ts';
 import { BrokerClient, brokerDirectory } from '../src/broker-client.ts';
 import bridge, { HELLO, QUOTA_REFRESH } from '../src/extension.ts';
@@ -26,6 +27,11 @@ function setup(t: TestContext) {
   const dir = brokerDirectory();
   mkdirSync(dirname(exe), { recursive: true });
   symlinkSync(fake, exe);
+  const token = join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  const createToken = () => {
+    mkdirSync(dirname(token), { recursive: true });
+    writeFileSync(token, '');
+  };
   const versions = join(home, 'fake-agy-versions.jsonl');
   writeFileSync(versions, '');
   const versionCalls = () => readFileSync(versions, 'utf8').split('\n').filter(Boolean).length;
@@ -38,11 +44,12 @@ function setup(t: TestContext) {
       return request.reply;
     };
   };
-  return { ...env, home, exe, dir, emit, versionCalls, state: () => readJson<BrokerStatus>(join(dir, 'broker.json')) };
+  return { ...env, home, exe, dir, token, createToken, emit, versionCalls, state: () => readJson<BrokerStatus>(join(dir, 'broker.json')) };
 }
 
-test('hello checks the broker executable identity and reuses its own probe until the file changes', t => {
+test('hello uses a matching cached executable version without executing agy', t => {
   const env = setup(t);
+  env.createToken();
   const emit = env.emit();
   const hello = () => emit(HELLO).agents[0];
   mkdirSync(env.dir, { recursive: true });
@@ -55,36 +62,108 @@ test('hello checks the broker executable identity and reuses its own probe until
 
   // The target is the same real file, but the broker was configured with a different path.
   atomicJson(env.dir, 'broker.json', { ...status, executableIdentity: executableFile(fake).identity });
-  assert.equal(hello().agentVersion, '1.0.0');
-  assert.equal(hello().agentVersion, '1.0.0');
-  assert.equal(env.versionCalls(), 1);
+  assert.deepEqual(hello(), { id: 'agy', available: true });
 
   atomicJson(env.dir, 'broker.json', status);
   unlinkSync(env.exe);
   copyFileSync(fake, env.exe);
   chmodSync(env.exe, 0o700);
-  assert.equal(hello().agentVersion, '1.0.0');
-  assert.equal(env.emit()(HELLO).agents[0].agentVersion, '1.0.0');
-  assert.equal(env.versionCalls(), 2);
+  assert.deepEqual(hello(), { id: 'agy', available: true });
 
   unlinkSync(env.exe);
   assert.deepEqual(hello(), { id: 'agy', available: false, reason: 'agy executable not found' });
-  assert.equal(env.versionCalls(), 2);
+  assert.equal(env.versionCalls(), 0);
 });
 
-test('hello retries a timed-out version probe without an executable change', t => {
+const signedOut = { id: 'agy', available: false, reason: 'agy is not signed in; run agy and sign in' };
+
+test('Linux hello checks token presence and fails open on filesystem errors', { skip: process.platform !== 'linux' }, t => {
   const env = setup(t);
   const emit = env.emit();
-  const hang = join(env.home, 'hang-version');
-  writeFileSync(hang, '');
-  const identity = executableFile(env.exe).identity;
-  assert.deepEqual(emit(HELLO).agents[0], { id: 'agy', available: false, reason: 'agy --version failed' });
-  assert.equal(env.versionCalls(), 1);
-  unlinkSync(hang);
-  assert.deepEqual(executableFile(env.exe).identity, identity);
-  assert.deepEqual(emit(HELLO).agents[0], { id: 'agy', available: true, agentVersion: '1.0.0' });
-  assert.equal(emit(HELLO).agents[0].available, true);
-  assert.equal(env.versionCalls(), 2);
+  const hello = () => emit(HELLO).agents[0];
+  assert.deepEqual(hello(), signedOut);
+  env.createToken();
+  assert.deepEqual(hello(), { id: 'agy', available: true });
+
+  unlinkSync(env.token);
+  mkdirSync(env.dir, { recursive: true });
+  writeFileSync(join(env.dir, 'broker.json'), 'not JSON');
+  assert.equal(hello().available, true);
+  unlinkSync(join(env.dir, 'broker.json'));
+  symlinkSync(env.token, env.token); // statSync throws ELOOP, not ENOENT.
+  assert.equal(hello().available, true);
+  assert.equal(env.versionCalls(), 0);
+});
+
+test('macOS uses recorded ACP results and ignores the Linux token path', t => {
+  const env = setup(t);
+  assert.equal(agyNeedsSignIn(undefined, 'darwin'), false);
+  const failure = { status: 'required', at: Date.now() - 1000 } as const;
+  env.createToken();
+  assert.equal(agyNeedsSignIn(failure, 'linux'), false);
+  assert.equal(agyNeedsSignIn(failure, 'darwin'), true);
+  assert.equal(agyNeedsSignIn({ ...failure, status: 'signed-in' }, 'darwin'), false);
+});
+
+test('hello follows auth failures and later ACP success across broker restarts', async t => {
+  const env = setup(t);
+  env.createToken();
+  utimesSync(env.token, 1, 1);
+  const emit = env.emit();
+  const hello = () => emit(HELLO).agents[0];
+  const signIn = () => env.state()?.agySignIn;
+  const failOpen = join(env.dir, 'fail-open');
+  const requireSignIn = join(env.dir, 'require-sign-in');
+  const options = { dir: env.dir, command: env.exe };
+  const connect = () => env.connect(undefined, options);
+  const stop = (broker: BrokerClient) => broker.stopBroker().finally(() => broker.disconnect());
+  const open = (broker: BrokerClient) => broker.open('auth-fixture', { cwd: env.home, mcpServers: [] });
+
+  const first = await connect();
+  try {
+    writeFileSync(failOpen, '');
+    await assert.rejects(open(first), { code: -32000, message: 'Fixture rejected open' });
+    assert.equal(signIn(), undefined);
+    assert.equal(hello().available, true);
+    unlinkSync(failOpen);
+
+    writeFileSync(requireSignIn, '');
+    await assert.rejects(open(first), { code: -32000, message: 'Authentication required' });
+    assert.equal(signIn()?.status, 'required');
+    assert.ok(signIn()!.at > 1000);
+    assert.deepEqual(hello(), signedOut);
+  } finally { await stop(first); }
+
+  const second = await connect();
+  try {
+    assert.equal(signIn()?.status, 'required');
+    assert.deepEqual(hello(), signedOut);
+    if (process.platform === 'linux') {
+      const newer = signIn()!.at / 1000 + 1;
+      utimesSync(env.token, newer, newer);
+      assert.equal(hello().available, true);
+    }
+    unlinkSync(env.token);
+    unlinkSync(requireSignIn);
+    await second.close(await open(second));
+    assert.equal(signIn()?.status, 'signed-in');
+    assert.equal(hello().available, true);
+  } finally { await stop(second); }
+  assert.equal(hello().available, true);
+  assert.doesNotMatch(readFileSync(join(env.dir, 'fake.jsonl'), 'utf8'), /session\/prompt|"event":"quota"/);
+});
+
+test('hello hides agy after initialize reports an authentication error', async t => {
+  const env = setup(t);
+  env.createToken();
+  utimesSync(env.token, 1, 1);
+  const broker = await env.connect(undefined, { dir: env.dir, command: env.exe });
+  try {
+    writeFileSync(join(env.dir, 'fail-initialize-auth'), '');
+    await assert.rejects(broker.open('auth-initialize', { cwd: env.home, mcpServers: [] }), { code: -32000, message: 'Authentication required' });
+    assert.equal(env.state()?.agySignIn?.status, 'required');
+    assert.deepEqual(env.emit()(HELLO).agents[0], signedOut);
+  } finally { await broker.stopBroker().finally(() => broker.disconnect()); }
 });
 
 test('quota refresh replies synchronously to unsupported versions and does not start a broker', t => {
@@ -98,6 +177,7 @@ test('quota refresh replies synchronously to unsupported versions and does not s
 
 test('a pi session without a host requests quota refresh and hello shows persisted results and errors', async t => {
   const env = setup(t);
+  env.createToken();
   const emit = env.emit();
   const agent = () => emit(HELLO).agents[0];
   const failureMarker = join(env.dir, 'fail-quota');

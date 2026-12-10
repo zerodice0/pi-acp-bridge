@@ -7,6 +7,8 @@ import { setImmediate as nextPoll, setTimeout as sleep } from 'node:timers/promi
 import { AcpClient } from './acp.ts';
 import { executableFile, sameExecutable } from './agy-executable.ts';
 import type { ExecutableIdentity } from './agy-executable.ts';
+import { isAgySignInError, readAgySignIn } from './agy-signin.ts';
+import type { AgySignIn } from './agy-signin.ts';
 import { advertisedModels } from './models.ts';
 import type { AgentModels } from './models.ts';
 import { atomicJson, checkSocketPath, groupMembers, minimalEnv, missing, privateDirectory, processInfo, readJson, sameProcess, signal, stopStaleGroup, tryFileLock } from './processes.ts';
@@ -34,6 +36,7 @@ export interface BrokerStatus {
   agentVersion?: string;
   executableVersion?: string;
   executableIdentity?: ExecutableIdentity;
+  agySignIn?: AgySignIn;
   sessions: { sessionId: string; runId: string; prompts: number }[];
   running: number;
   quota?: QuotaSnapshot;
@@ -93,6 +96,7 @@ export class Broker {
   private retiring?: Promise<void>;
   private agentIdentity?: Identity;
   private agentVersion?: string;
+  private agySignIn?: AgySignIn;
   private models?: AgentModels;
   private modelsAt?: string;
   private executableVersion?: string;
@@ -143,6 +147,7 @@ export class Broker {
       unlink(this.path('broker.sock'));
       const old = readJson<BrokerStatus>(this.path('broker.json'));
       await stopStaleGroup(old?.broker ?? old?.agy);
+      this.agySignIn = readAgySignIn(old?.agySignIn);
       this.models = old?.models;
       this.modelsAt = old?.modelsAt;
       this.quota.snapshot = old?.quota;
@@ -296,11 +301,22 @@ export class Broker {
       const config = text(input.configId);
       if (!config || !['model', 'thought_level'].includes(config)) throw new RpcError(-32602, 'Unsupported ACP configuration option');
     }
-    if (action !== 'prompt') return { result: await acp.request(`session/${action}`, input, session.requests.signal) };
+    if (action !== 'prompt') return { result: await this.observeSignIn(acp.request(`session/${action}`, input, session.requests.signal)) };
     session.prompts++;
     this.changed();
-    try { return { result: await acp.request('session/prompt', input, session.requests.signal) }; }
+    try { return { result: await this.observeSignIn(acp.request('session/prompt', input, session.requests.signal)) }; }
     finally { session.prompts--; this.changed(); }
+  }
+  private async observeSignIn<T>(operation: Promise<T>): Promise<T> {
+    try { return await operation; }
+    catch (error) {
+      if (isAgySignInError(error)) this.recordSignIn('required');
+      throw error;
+    }
+  }
+  private recordSignIn(status: AgySignIn['status']): void {
+    this.agySignIn = { status, at: Date.now() };
+    this.persist();
   }
   private async open(host: Host, action: 'new' | 'resume' | 'load', input: Data, runId?: string,
     existingId?: string, existingSecret?: string): Promise<{ result: unknown; after?: () => void }> {
@@ -312,7 +328,7 @@ export class Broker {
     if (existingId && (!existingSecret || !this.owners.authorizes(existingId, existingSecret))) throw unauthorized();
     const old = existingId ? this.sessions.get(existingId) : undefined;
     if (old?.closing && old.host !== host) await old.closing.catch(() => {});
-    const acp = await this.agent();
+    const acp = await this.observeSignIn(this.agent());
     const checkConnection = () => {
       if (!this.hosts.has(host) || this.stopping || this.acp !== acp) throw new Disconnected('Connection closed while opening session');
     };
@@ -336,11 +352,12 @@ export class Broker {
           throw new RpcError(-32000, 'Cannot publish session reservation');
         }
       });
-      const details = object(await acp.request(`session/${action}`, input, session.requests.signal));
+      const details = object(await this.observeSignIn(acp.request(`session/${action}`, input, session.requests.signal)));
       const replyId = text(details.sessionId);
       if (existingId && replyId && existingId !== replyId) throw new Error('ACP returned a different session ID');
       id = existingId ?? replyId;
       if (!id) throw new Error('ACP did not return a session ID');
+      this.recordSignIn('signed-in');
       const sessionId = id;
       await this.owners.transaction((owners, save) => {
         checkConnection();
@@ -536,7 +553,7 @@ export class Broker {
   private status(): BrokerStatus {
     const sessions = [...this.sessions].map(([sessionId, session]) => ({ sessionId, runId: session.runId, prompts: session.prompts }));
     return { protocol: PROTOCOL, broker: this.identity, agy: this.agentIdentity, agentVersion: this.agentVersion,
-      executableVersion: this.executableVersion, executableIdentity: this.executableIdentity,
+      executableVersion: this.executableVersion, executableIdentity: this.executableIdentity, agySignIn: this.agySignIn,
       sessions, running: sessions.filter(session => session.prompts > 0).length,
       quota: this.quota.snapshot, quotaError: this.quota.failure, models: this.models, modelsAt: this.modelsAt };
   }
